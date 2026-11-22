@@ -10,14 +10,12 @@ UNUSED_IMPORT_HINT = "remove unused imports; re-exports belong in `__all__` or p
 NB_EXPORT_KEYS = {"export", "exports", "exporti"}
 NB_MIX_EXEMPT_KEYS = {"export", "exports", "exporti", "exec_doc"}
 ALL_RULES = "all"
+_FSTART, _FEND, _TSTART, _TEND = (getattr(tokenize, n, None) for n in ("FSTRING_START", "FSTRING_END", "TSTRING_START", "TSTRING_END"))
 STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_END", "TSTRING_MIDDLE", "TSTRING_END") if hasattr(tokenize, n)}
-NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run "
-    "comment-in-example example-run".split())
+NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
-SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal inefficient-multiline-expression "
-    "lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring "
-    "single-statement-body unused-import".split())
+SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body split-string-literal unused-import".split())
 COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
     ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -186,7 +184,7 @@ def filter_violations(violations: list[tuple], ignored: set[str] | None = None) 
 def _contains_multiline_str(node) -> bool:
     "Check if node or any descendant is a multiline string."
     for n in ast.walk(node):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) and "\n" in n.value: return True
+        if isinstance(n, ast.Constant) and ((isinstance(n.value, str) and "\n" in n.value) or (isinstance(n.value, bytes) and b"\n" in n.value)): return True
         if isinstance(n, ast.JoinedStr) and any(isinstance(v, ast.Constant) and "\n" in str(v.value) for v in n.values): return True
     return False
 
@@ -729,10 +727,11 @@ def _multiline_sig_issue(ctx: SourceCtx, node) -> Issue | None:
     msg = with_hint("inefficient multiline signature/header", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return _new_issue(ctx, "inefficient-multiline-signature", start, msg, seg_lines)
 
-def _multiline_expr_issue(ctx: SourceCtx, node) -> Issue | None:
+def _multiline_expr_issue(ctx: SourceCtx, node, split_ranges=()) -> Issue | None:
     "Issue for inefficient multiline expression."
     if not node or getattr(node, "end_lineno", node.lineno) <= node.lineno: return None
     if _contains_multiline_str(node): return None
+    if any(s <= node.lineno and node.end_lineno <= e for s, e in split_ranges): return None
     seg_lines = segment_lines(ctx.source, node)
     if not seg_lines or len(seg_lines) <= 1: return None
     if not is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, node.lineno)): return None
@@ -824,10 +823,176 @@ def _closer_drops_comma(ctx: SourceCtx, opener_row: int, closer: str) -> bool:
     if not idxs or not idxs[-1]: return False
     prev = toks[idxs[-1] - 1]
     return prev.string in ")]" or (prev.type == tokenize.NAME and not keyword.iskeyword(prev.string))
-def _standalone_closer_issues(ctx: SourceCtx) -> list[Issue]:
+
+_STR_KINDS = {"str", "fstr", "tstr"}
+def _str_prefix(s: str) -> str: return re.match(r"[a-zA-Z]*", s).group()
+def _tok_off(ctx: SourceCtx, pos: tuple) -> int: return ctx.offsets[pos[0] - 1] + pos[1]
+def _unescape_quotes(body: str, q: str) -> str: return re.sub(r"(?<!\\)((?:\\\\)*)\\" + q, r"\1" + q, body)
+
+def _triple_body(val: str | bytes, q: str) -> str:
+    "Escape `val` for a triple-quoted literal using quote `q`, preserving real newlines."
+    nl, pfx = (b"\n", 1) if isinstance(val, bytes) else ("\n", 0)
+    lines = [_unescape_quotes((r := repr(part))[pfx + 1:-1], r[pfx]) for part in val.split(nl)]
+    body = "\n".join(lines).replace(q * 3, q * 2 + "\\" + q)
+    return body[:-1] + "\\" + q if body.endswith(q) else body
+
+def _format_split_str(orig_src: str, units: list) -> tuple[str | None, bool]:
+    "Format implicitly concatenated plain/raw/bytes/f-string literals into one literal."
+    try: node = ast.parse(f"(\n{orig_src}\n)", mode="eval").body
+    except SyntaxError: return None, False
+    orig_dump = ast.dump(node)
+    def ok(cand):
+        try: return ast.dump(ast.parse(cand, mode="eval").body) == orig_dump
+        except SyntaxError: return False
+    s0 = units[0][1].string
+    q0 = s0[len(_str_prefix(s0))]
+    qs = (q0, "'" if q0 == '"' else '"')
+    all_raw = all("r" in _str_prefix(u[1].string).lower() for u in units)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        val = node.value
+        is_bytes = isinstance(val, bytes)
+        nl, b_pfx = (b"\n", "b") if is_bytes else ("\n", "")
+        is_ml = nl in val.strip(nl)
+        if all_raw:
+            try: text = val.decode("ascii") if is_bytes else val
+            except UnicodeDecodeError: text = None
+            if text is not None:
+                raw_pfx = "rb" if is_bytes else "r"
+                for q in qs:
+                    delim = q * 3 if is_ml else q
+                    cand = f"{raw_pfx}{delim}{text}{delim}"
+                    if ok(cand): return cand, is_ml
+        if is_ml:
+            raw_nl = val.decode("latin1") if is_bytes else val
+            for q in sorted(qs, key=lambda q: (q * 3 in raw_nl, raw_nl.endswith(q))):
+                cand = f"{b_pfx}{q * 3}{_triple_body(val, q)}{q * 3}"
+                if ok(cand): return cand, True
+            return None, True
+        r = repr(val)
+        cands = [r]
+        if q0 == '"' and r[len(b_pfx)] == "'":
+            inner = r[len(b_pfx) + 1:-1]
+            if '"' not in inner and "'" not in inner: cands.insert(0, f'{b_pfx}"{inner}"')
+        for cand in cands:
+            if ok(cand): return cand, False
+        return None, False
+    if isinstance(node, ast.JoinedStr):
+        lit = "".join(c.value for c in node.values if isinstance(c, ast.Constant) and isinstance(c.value, str))
+        is_ml = "\n" in lit.strip("\n")
+        if not is_ml:
+            cand = ast.unparse(node)
+            return (cand, False) if ok(cand) else (None, False)
+        for q in qs:
+            parts = []
+            for v in node.values:
+                if isinstance(v, ast.Constant): parts.append(_triple_body(v.value, q).replace("{", "{{").replace("}", "}}"))
+                else:
+                    u = ast.unparse(ast.JoinedStr([v]))
+                    parts.append(u[4:-3] if u[1:4] in ('"""', "'''") else u[2:-1])
+            cand = f"f{q * 3}{''.join(parts)}{q * 3}"
+            if ok(cand): return cand, True
+        return None, True
+    return None, False
+
+def _group_str_items(tokens: list) -> list:
+    "Group raw tokens into flat `(kind, start_tok, end_tok)` tuples, collapsing f/t-string spans."
+    items, i, n = [], 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.type == tokenize.STRING:
+            pfx = _str_prefix(tok.string).lower()
+            items.append(("fstr" if "f" in pfx else ("tstr" if "t" in pfx else "str"), tok, tok))
+            i += 1
+        elif (_FSTART and tok.type == _FSTART) or (_TSTART and tok.type == _TSTART):
+            is_f = tok.type == _FSTART
+            start_t, end_t = (_FSTART, _FEND) if is_f else (_TSTART, _TEND)
+            end_tok, depth, i = tok, 1, i + 1
+            while i < n and depth:
+                if tokens[i].type == start_t: depth += 1
+                elif tokens[i].type == end_t: depth -= 1
+                end_tok, i = tokens[i], i + 1
+            items.append(("fstr" if is_f else "tstr", tok, end_tok))
+        else:
+            items.append((tok.type, tok, tok))
+            i += 1
+    return items
+
+def _grouping_parens(items: list, run_start: int, run_end: int):
+    "Return `(open_tok, close_tok, needs_space)` if the run is the sole expression in grouping parens."
+    l, r = run_start - 1, run_end + 1
+    while l >= 0 and items[l][0] == tokenize.NL: l -= 1
+    while r < len(items) and items[r][0] == tokenize.NL: r += 1
+    if l < 0 or r >= len(items) or items[l][0] != tokenize.OP or items[r][0] != tokenize.OP: return None
+    ot, ct = items[l][1], items[r][1]
+    if ot.string != "(" or ct.string != ")": return None
+    p = l - 1
+    while p >= 0 and items[p][0] in (tokenize.NL, tokenize.COMMENT): p -= 1
+    if p < 0: return ot, ct, False
+    if items[p][0] in _STR_KINDS: return None
+    prev = items[p][1]
+    if prev.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING): return ot, ct, False
+    if prev.type == tokenize.OP and prev.string not in {")", "]", "}", "..."}: return ot, ct, False
+    if prev.type == tokenize.NAME and keyword.iskeyword(prev.string) and prev.string not in {"True", "False", "None"}:
+        return ot, ct, prev.end == ot.start
+    return None
+
+def _split_string_issues(ctx: SourceCtx):
+    "Issues for multiline implicitly concatenated string literals, plus owned closer lines and string line ranges."
+    issues, closers, ranges = [], set(), []
+    try: tokens = list(tokenize.generate_tokens(io.StringIO(ctx.source).readline))
+    except tokenize.TokenError: return issues, closers, ranges
+    items = _group_str_items(tokens)
+    i, n = 0, len(items)
+    while i < n:
+        if items[i][0] not in _STR_KINDS:
+            i += 1
+            continue
+        run_start, units, has_comment, last_str, j = i, [items[i]], False, i, i + 1
+        while j < n:
+            kind = items[j][0]
+            if kind in _STR_KINDS:
+                units.append(items[j])
+                last_str = j
+            elif kind == tokenize.NL: pass
+            elif kind == tokenize.COMMENT: has_comment = True
+            else: break
+            j += 1
+        i = last_str + 1
+        if len(units) < 2: continue
+        first_tok, last_tok = units[0][1], units[-1][2]
+        if first_tok.start[0] >= last_tok.end[0]: continue
+        if last_str + 1 < n and items[last_str + 1][0] == tokenize.COMMENT: has_comment = True
+        if has_comment:
+            ranges.append((first_tok.start[0], last_tok.end[0]))
+            continue
+        parens = _grouping_parens(items, run_start, last_str)
+        lineno = parens[0].start[0] if parens else first_tok.start[0]
+        if lineno in ctx.suppressed or first_tok.start[0] in ctx.suppressed: continue
+        if not parens:
+            l = run_start - 1
+            while l >= 0 and items[l][0] == tokenize.NL: l -= 1
+            if l >= 0 and items[l][0] == tokenize.COMMENT and items[l][1].start[0] in ctx.suppressed: continue
+        run_s, run_e = _tok_off(ctx, first_tok.start), _tok_off(ctx, last_tok.end)
+        orig_src = ctx.source[run_s:run_e]
+        repl, is_ml = (None, False) if any(u[0] == "tstr" for u in units) else _format_split_str(orig_src, units)
+        edit = None
+        if repl is not None:
+            if parens:
+                ot, ct, needs_space = parens
+                edit = _tok_off(ctx, ot.start), _tok_off(ctx, ct.end), (" " if needs_space else "") + repl
+            else: edit = run_s, run_e, repl
+        end_line = parens[1].end[0] if parens else last_tok.end[0]
+        if parens and parens[1].start[0] > parens[0].start[0]: closers.add(parens[1].start[0])
+        ranges.append((lineno, end_line))
+        hint = "use a triple-quoted multiline string literal" if is_ml else "join into a single-line string literal"
+        _append_issue(issues, _new_issue(ctx, "split-string-literal", lineno, with_hint("split string literal", hint), ctx.lines[lineno - 1:end_line], edit))
+    return issues, closers, ranges
+
+def _standalone_closer_issues(ctx: SourceCtx, skip_lines: set[int] = ()) -> list[Issue]:
     "Issues for closing brackets on their own line."
     issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
+        if lineno in skip_lines: continue
         toks = info["tokens"]
         if len(toks) != 1 or not info["stack"]: continue
         tok = toks[0]
@@ -938,9 +1103,11 @@ def source_issues(source: str, path: str, check_unused: bool=True) -> list[Issue
     "Collect style issues and optional fixes from source."
     ctx, issues = _source_ctx(source, path)
     if ctx is None: return issues
+    split_issues, split_closers, split_ranges = _split_string_issues(ctx)
+    issues += split_issues
     if check_unused: issues += _unused_import_issues(ctx)
     issues += _short_import_issues(ctx)
-    issues += _standalone_closer_issues(ctx)
+    issues += _standalone_closer_issues(ctx, skip_lines=split_closers)
     issues += _continuation_indent_issues(ctx)
     issues += _line_length_issues(ctx)
     issues += _semicolon_issues(ctx)
@@ -949,7 +1116,7 @@ def source_issues(source: str, path: str, check_unused: bool=True) -> list[Issue
         if isinstance(node, ast.Dict): _append_issue(issues, _dict_issue(ctx, node))
         if isinstance(node, ast.AnnAssign):
             _append_issue(issues, _lhs_issue(ctx, node))
-            _append_issue(issues, _multiline_expr_issue(ctx, node.value))
+            _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
             issues += _annotation_issues(ctx, node.annotation)
         if isinstance(node, ast.ImportFrom): _append_issue(issues, _from_import_issue(ctx, node))
         has_doc = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body
@@ -960,8 +1127,8 @@ def source_issues(source: str, path: str, check_unused: bool=True) -> list[Issue
             for arg in _all_args(node.args):
                 if arg.annotation: issues += _annotation_issues(ctx, arg.annotation, check_nested=True)
         if isinstance(node, ast.ClassDef): _append_issue(issues, _multiline_sig_issue(ctx, node))
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Return)): _append_issue(issues, _multiline_expr_issue(ctx, node.value))
-        if isinstance(node, ast.Expr) and not is_docstring_stmt(node): _append_issue(issues, _multiline_expr_issue(ctx, node.value))
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Return)): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
+        if isinstance(node, ast.Expr) and not is_docstring_stmt(node): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
         for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite))
     return issues
 

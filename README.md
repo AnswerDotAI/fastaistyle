@@ -296,6 +296,20 @@ result = call(
 result = call(a, b, c)
 ```
 
+### `split string literal` (`split-string-literal`)
+Don't split a string across lines with implicit concatenation. Join single-line text into one string literal (string content is exempt from the line-length limit), and use a triple-quoted string when the value spans multiple lines. Commented segments such as annotated regular expressions are left alone.
+
+```python
+# Bad
+msg = (
+    "Large code write in clikernel exec. "
+    "Check for bloat and duplication."
+)
+
+# Good
+msg = "Large code write in clikernel exec. Check for bloat and duplication."
+```
+
 ### `lhs assignment annotation` (`lhs-assignment-annotation`)
 Avoid `x: int = 1` and bare `x: int` annotations in normal code. Put type hints on function parameters and return values instead. Dataclass and BaseModel fields are exempt, since their annotations are part of the class contract. Auto-fixing only rewrites value-bearing assignments like `x: int = 1`.
 

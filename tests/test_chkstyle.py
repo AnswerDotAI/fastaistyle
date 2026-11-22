@@ -104,6 +104,82 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
     assert ns["text"] == "\n    SELECT id\n            FROM t"
 
 
+def test_split_string_literal_joins_single_line_and_converts_multiline_strings():
+    src = _source('''
+        WARN = (
+            'Large code write ({n} non-blank lines) in clikernel exec. '
+            'STOP and check before continuing: does this reproduce a dependency or sibling package, '
+            'bridge a missing upstream API, or work around a missing install, tool, permission, or slice boundary?'
+        )
+        RAW = (
+            r'\\d+\\s+'
+            r'[a-z]+'
+        )
+        BSLASH = 'alpha ' \\
+            'beta'
+        FMT = (
+            'hello {x} '
+            'world'
+        ).format(x=1)
+        ONE_TUPLE = (
+            'keep '
+            'tuple',
+        )
+        def build(n, a, b):
+            ml = (
+                "line 1 with \\"\\"\\" and →\\n"
+                "line 2\\r\\n"
+            )
+            bl = (
+                b'byte 1\\n'
+                b'byte 2\\n'
+            )
+            fsingle = (
+                f'got {n} items '
+                'for {k} total'
+            )
+            fml = (
+                f"first {a}\\n"
+                f"second {b}\\n"
+            )
+            def inner():
+                return(
+                    'done '
+                    'here'
+                )
+            return ml, bl, fsingle, fml, inner(), str(
+                'in '
+                'call'
+            )
+        ''')
+    assert _rules(_check(src)) == {"split-string-literal", "closing-bracket", "inefficient-multiline-expression"}
+    fixed = _fix(src)
+    assert _check(fixed) == []
+    assert "WARN = 'Large code write" in fixed and "'''line 1 with \"\"\" and →\nline 2\\r\n'''" in fixed
+    assert "b'''byte 1\nbyte 2\n'''" in fixed and "f'got {n} items for {{k}} total'" in fixed
+    assert 'f"""first {a}\nsecond {b}\n"""' in fixed
+    assert "ONE_TUPLE = ('keep tuple',)" in fixed and "FMT = 'hello {x} world'.format(x=1)" in fixed
+    before, after = _run(src), _run(fixed)
+    for k in ("WARN", "RAW", "BSLASH", "FMT", "ONE_TUPLE"): assert before[k] == after[k]
+    assert before["build"](3, "x", "y") == after["build"](3, "x", "y")
+    protected = _source('''
+        PAT = (
+            r'foo'  # match foo
+            r'bar'  # match bar
+        )
+        TRAIL = (
+            'foo '
+            'bar'  # keep me
+        )
+        KEPT = (  # chkstyle: ignore-node
+            'leave '
+            'split'
+        )
+        ''')
+    assert not ({"split-string-literal", "inefficient-multiline-expression"} & _rules(_check(protected)))
+    assert _fix(protected) == protected
+
+
 def test_width_decisions_distinguish_code_from_literal_and_comment_tokens():
     for width in (80, 81):
         src = f"if {'x' * width}:\n    return_value = {'y' * 40}\n"
