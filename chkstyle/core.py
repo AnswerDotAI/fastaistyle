@@ -1,6 +1,7 @@
 import ast, functools, io, json, keyword, math, os, re, symtable, sys, tokenize, tomllib
 from dataclasses import dataclass
 from fastcore.nbio import mk_cell
+from rgapi import fd
 
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".venv", "venv", "dist", "build"}
 WRAP_WIDTH = 120
@@ -58,45 +59,21 @@ def load_config(root="."):
     if user.get("skip-path-re") and proj.get("skip-path-re"): cfg["skip-path-re"] = f"(?:{user['skip-path-re']})|(?:{proj['skip-path-re']})"
     return cfg
 
-def _norm_relpath(path: str) -> str:
-    "Normalize a relative path for config matching."
-    norm = os.path.normpath(path).replace(os.sep, "/")
-    if norm == ".": return ""
-    return norm.removeprefix("./").strip("/")
-
-def _parse_skip_paths(skip_paths) -> tuple[set, set]:
-    "Split skip paths into folder names and relative paths."
-    if not skip_paths: return set(), set()
-    if isinstance(skip_paths, str): skip_paths = [part.strip() for part in skip_paths.split(",")]
-    names, rel_paths = set(), set()
-    for item in skip_paths:
-        if not item: continue
-        path = _norm_relpath(str(item).strip())
-        if not path: continue
-        if "/" in path: rel_paths.add(path)
-        else: names.add(path)
-    return names, rel_paths
-
-def _skip(d, rel_path: str, skip_path_re, skip_names: set[str], skip_rel_paths: set[str]) -> bool:
-    "Check whether path entry should be skipped."
-    if d in SKIP_DIRS or d.startswith("."): return True
-    if skip_path_re and (skip_path_re.match(d) or skip_path_re.match(rel_path)): return True
-    if d in skip_names: return True
-    return any(rel_path == path or rel_path.startswith(f"{path}/") for path in skip_rel_paths)
+def _norm_skip(item) -> str:
+    norm = os.path.normpath(str(item).strip()).replace(os.sep, "/")
+    return "" if norm == "." else norm.removeprefix("./").strip("/")
 
 def iter_py_files(root: str, skip_path_re=None, skip_paths=None):
-    "Iter py and ipynb files."
-    skip_names, skip_rel_paths = _parse_skip_paths(skip_paths)
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        rel_dir = _norm_relpath(os.path.relpath(dirpath, root))
-        dirnames[:] = [d for d in dirnames if not _skip(d, _norm_relpath(f"{rel_dir}/{d}"), skip_path_re, skip_names, skip_rel_paths)]
-        for name in filenames:
-            if not (name.endswith(".py") or name.endswith(".ipynb")): continue
-            rel_path = _norm_relpath(f"{rel_dir}/{name}")
-            if _skip(name, rel_path, skip_path_re, skip_names, skip_rel_paths): continue
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path): continue
-            yield path
+    "Iter py and ipynb files, respecting `.gitignore` and configured skips."
+    if not os.path.isdir(root): return
+    skips = [p for item in _as_list(skip_paths) if (p := _norm_skip(item))]
+    root_abs = os.path.abspath(root)
+    for path in sorted(fd(root=root, ext=["py", "ipynb"], skip_dir=sorted(SKIP_DIRS | set(skips)), exclude=skips or None)):
+        if path.is_symlink(): continue
+        rel_os = os.path.relpath(path, root_abs)
+        rel = rel_os.replace(os.sep, "/")
+        if skip_path_re and (skip_path_re.match(rel) or any(skip_path_re.match(part) for part in rel.split("/"))): continue
+        yield os.path.join(root, rel_os)
 
 def dict_keyword_keys(node) -> list[str] | None:
     "Dict keys that can be represented as kwargs."

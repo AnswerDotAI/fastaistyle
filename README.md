@@ -107,6 +107,8 @@ Skip specific paths by name/path (repeatable):
 chkstyle --skip-path vendor --skip-path src/generated
 ```
 
+Directory traversal respects `.gitignore` and `.ignore` files automatically alongside `skip_paths` and `--skip-path-re`.
+
 The checker prints violations with file paths, line numbers, the offending code, and a short fix hint. When violations are found, it also prints a reminder to prioritize clarity and match the spirit of the style guide.
 
 ### Jupyter Notebook Support

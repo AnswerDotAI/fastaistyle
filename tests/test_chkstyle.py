@@ -351,19 +351,21 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
         fix = ["dict-literal"]
         ''')
     src = 'x: int = 1\ndata = {"a": 1, "b": 2, "c": 3}\na = 1; b = 2\n'
-    files = {name: _write(root, name, src) for name in ("_proc/t.py", "gen/t.py", "pkg/_modidx.py", "pkg/a.py")}
+    _write(root, ".gitignore", "ignored/\n")
+    files = {name: _write(root, name, src) for name in ("_proc/t.py", "gen/t.py", "ignored/t.py", "pkg/_modidx.py", "pkg/a.py")}
+    (root / "pkg/link.py").symlink_to(files["ignored/t.py"])
     nb_path = _notebook(root, [src], "pkg/t.ipynb")
     monkeypatch.chdir(tmp_path)
     assert chkstyle.main(["chkstyle", "--fix", "proj/pkg"]) == 0
     assert chkstyle.main(["chkstyle", "--fix", "proj"]) == 0
     assert files["pkg/a.py"].read_text() == src.replace('{"a": 1, "b": 2, "c": 3}', "dict(a=1, b=2, c=3)")
     assert "data = dict(" in json.loads(nb_path.read_text())["cells"][0]["source"]
-    for name in ("_proc/t.py", "gen/t.py", "pkg/_modidx.py"): assert files[name].read_text() == src
+    for name in ("_proc/t.py", "gen/t.py", "ignored/t.py", "pkg/_modidx.py"): assert files[name].read_text() == src
     capsys.readouterr()
     assert chkstyle.main(["chkstyle", "--fix", "--fix-rule", "lhs-assignment-annotation", "--skip-path", "_proc",
         "--skip-path-re", "^never$", "proj"]) == 1
     for name in ("gen/t.py", "pkg/_modidx.py"): assert files[name].read_text() == src.replace("x: int", "x")
-    assert files["_proc/t.py"].read_text() == src
+    for name in ("_proc/t.py", "ignored/t.py"): assert files[name].read_text() == src
     out = capsys.readouterr().out
-    assert "gen/t.py" in out and "pkg/_modidx.py" in out and "_proc/t.py" not in out
+    assert "gen/t.py" in out and "pkg/_modidx.py" in out and "_proc/t.py" not in out and "ignored/t.py" not in out and "link.py" not in out
     assert "lhs-assignment-annotation" not in _rules(chkstyle.check_notebook(str(nb_path)))

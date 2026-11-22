@@ -16,7 +16,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
 ]
 
-dependencies = ["fastcore>=2.1.18", "ipython>=9.17.1"]
+dependencies = ["fastcore>=2.1.18", "ipython>=9.17.1", "rgapi"]
 
 [project.optional-dependencies]
 dev = [
