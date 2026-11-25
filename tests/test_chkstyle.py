@@ -105,17 +105,26 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
 
 
 def test_split_string_literal_joins_single_line_and_converts_multiline_strings():
-    src = _source('''
+    src = _source(r'''
+        import re
         WARN = (
             'Large code write ({n} non-blank lines) in clikernel exec. '
             'STOP and check before continuing: does this reproduce a dependency or sibling package, '
             'bridge a missing upstream API, or work around a missing install, tool, permission, or slice boundary?'
         )
         RAW = (
-            r'\\d+\\s+'
+            r'\d+\s+'
             r'[a-z]+'
         )
-        BSLASH = 'alpha ' \\
+        RAW_QUOTES = (
+            r"""(?:^%%\s+['"]?([^\s'"]+)|"""
+            r"""foo)"""
+        )
+        RAW_CALL = re.compile(
+            r'\d+\s+',
+            re.M,
+        )
+        BSLASH = 'alpha ' \
             'beta'
         FMT = (
             'hello {x} '
@@ -127,27 +136,31 @@ def test_split_string_literal_joins_single_line_and_converts_multiline_strings()
         )
         def build(n, a, b):
             ml = (
-                "line 1 with \\"\\"\\" and →\\n"
-                "line 2\\r\\n"
+                "line 1 with \"\"\" and →\n"
+                "line 2\r\n"
             )
             bl = (
-                b'byte 1\\n'
-                b'byte 2\\n'
+                b'byte 1\n'
+                b'byte 2\n'
             )
             fsingle = (
                 f'got {n} items '
                 'for {k} total'
             )
+            rfsingle = (
+                rf'\b{n}\s+'
+                rf"""['"](\w+)['"]"""
+            )
             fml = (
-                f"first {a}\\n"
-                f"second {b}\\n"
+                f"first {a}\n"
+                f"second {b}\n"
             )
             def inner():
                 return(
                     'done '
                     'here'
                 )
-            return ml, bl, fsingle, fml, inner(), str(
+            return ml, bl, fsingle, rfsingle, fml, inner(), str(
                 'in '
                 'call'
             )
@@ -156,11 +169,14 @@ def test_split_string_literal_joins_single_line_and_converts_multiline_strings()
     fixed = _fix(src)
     assert _check(fixed) == []
     assert "WARN = 'Large code write" in fixed and "'''line 1 with \"\"\" and →\nline 2\\r\n'''" in fixed
+    assert r'''RAW_QUOTES = r"""(?:^%%\s+['"]?([^\s'"]+)|foo)"""''' in fixed
+    assert r"RAW_CALL = re.compile(r'\d+\s+', re.M)" in fixed
     assert "b'''byte 1\nbyte 2\n'''" in fixed and "f'got {n} items for {{k}} total'" in fixed
+    assert r"""rf'''\b{n}\s+['"](\w+)['"]'''""" in fixed
     assert 'f"""first {a}\nsecond {b}\n"""' in fixed
     assert "ONE_TUPLE = ('keep tuple',)" in fixed and "FMT = 'hello {x} world'.format(x=1)" in fixed
     before, after = _run(src), _run(fixed)
-    for k in ("WARN", "RAW", "BSLASH", "FMT", "ONE_TUPLE"): assert before[k] == after[k]
+    for k in ("WARN", "RAW", "RAW_QUOTES", "RAW_CALL", "BSLASH", "FMT", "ONE_TUPLE"): assert before[k] == after[k]
     assert before["build"](3, "x", "y") == after["build"](3, "x", "y")
     protected = _source('''
         PAT = (
@@ -178,6 +194,9 @@ def test_split_string_literal_joins_single_line_and_converts_multiline_strings()
         ''')
     assert not ({"split-string-literal", "inefficient-multiline-expression"} & _rules(_check(protected)))
     assert _fix(protected) == protected
+    unjoinable = "X = (\n    r\"\"\"has ''' and \"\"\"\n    r'''has \"\"\"'''\n)\n"
+    assert "split-string-literal" in _rules(_check(unjoinable))
+    assert _fix(unjoinable, ["split-string-literal"]) == unjoinable
 
 
 def test_width_decisions_distinguish_code_from_literal_and_comment_tokens():

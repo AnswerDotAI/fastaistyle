@@ -1,4 +1,4 @@
-import ast, functools, io, json, keyword, math, os, re, symtable, sys, tokenize, tomllib
+import ast, functools, io, json, keyword, math, os, re, symtable, sys, tokenize, tomllib, warnings
 from dataclasses import dataclass
 from fastcore.nbio import mk_cell
 from rgapi import fd
@@ -704,6 +704,25 @@ def _multiline_sig_issue(ctx: SourceCtx, node) -> Issue | None:
     msg = with_hint("inefficient multiline signature/header", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return _new_issue(ctx, "inefficient-multiline-signature", start, msg, seg_lines)
 
+def _same_expr(cand: str, orig_dump: str) -> bool:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        try: return ast.dump(ast.parse(cand, mode="eval").body) == orig_dump
+        except SyntaxError: return False
+
+def _join_expr_lines(seg_lines: list[str], node) -> str | None:
+    "Join multiline expression lines at line breaks, preserving raw strings and quotes."
+    orig_dump, parts = ast.dump(node), [l.strip() for l in seg_lines]
+    for drop_comma in (True, False):
+        out = parts[0]
+        for p in parts[1:]:
+            if out.endswith("\\"): out = out[:-1].rstrip() + " " + p
+            elif drop_comma and out.endswith(",") and p.startswith((")", "]", "}")): out = out[:-1] + p
+            elif out.endswith(("(", "[", "{", ".")) or p.startswith((")", "]", "}", ",", ".")): out += p
+            else: out += " " + p
+        if _same_expr(out, orig_dump): return out
+    return None
+
 def _multiline_expr_issue(ctx: SourceCtx, node, split_ranges=()) -> Issue | None:
     "Issue for inefficient multiline expression."
     if not node or getattr(node, "end_lineno", node.lineno) <= node.lineno: return None
@@ -715,8 +734,9 @@ def _multiline_expr_issue(ctx: SourceCtx, node, split_ranges=()) -> Issue | None
     edit = None
     if not _has_comments(seg_lines):
         indent = first_line_indent(ctx.lines, node.lineno)
-        repl = ast.unparse(node)
-        if indent + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, node.col_offset, indent)
+        repl = _join_expr_lines(seg_lines, node)
+        if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
+        if repl and indent + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, node.col_offset, indent)
         if repl: edit = _node_edit(ctx, node, repl)
     msg = with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return _new_issue(ctx, "inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
@@ -818,32 +838,31 @@ def _format_split_str(orig_src: str, units: list) -> tuple[str | None, bool]:
     try: node = ast.parse(f"(\n{orig_src}\n)", mode="eval").body
     except SyntaxError: return None, False
     orig_dump = ast.dump(node)
-    def ok(cand):
-        try: return ast.dump(ast.parse(cand, mode="eval").body) == orig_dump
-        except SyntaxError: return False
     s0 = units[0][1].string
     q0 = s0[len(_str_prefix(s0))]
     qs = (q0, "'" if q0 == '"' else '"')
-    all_raw = all("r" in _str_prefix(u[1].string).lower() for u in units)
+    pfxs = [_str_prefix(u[1].string).lower() for u in units]
+    all_raw, any_raw = all("r" in p for p in pfxs), any("r" in p for p in pfxs)
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         val = node.value
         is_bytes = isinstance(val, bytes)
         nl, b_pfx = (b"\n", "b") if is_bytes else ("\n", "")
         is_ml = nl in val.strip(nl)
-        if all_raw:
+        if any_raw:
             try: text = val.decode("ascii") if is_bytes else val
             except UnicodeDecodeError: text = None
             if text is not None:
                 raw_pfx = "rb" if is_bytes else "r"
-                for q in qs:
-                    delim = q * 3 if is_ml else q
+                delims = [q * 3 for q in qs] if is_ml else [*qs, *(q * 3 for q in qs)]
+                for delim in delims:
                     cand = f"{raw_pfx}{delim}{text}{delim}"
-                    if ok(cand): return cand, is_ml
+                    if _same_expr(cand, orig_dump): return cand, is_ml
+            if all_raw: return None, is_ml
         if is_ml:
             raw_nl = val.decode("latin1") if is_bytes else val
             for q in sorted(qs, key=lambda q: (q * 3 in raw_nl, raw_nl.endswith(q))):
                 cand = f"{b_pfx}{q * 3}{_triple_body(val, q)}{q * 3}"
-                if ok(cand): return cand, True
+                if _same_expr(cand, orig_dump): return cand, True
             return None, True
         r = repr(val)
         cands = [r]
@@ -851,23 +870,28 @@ def _format_split_str(orig_src: str, units: list) -> tuple[str | None, bool]:
             inner = r[len(b_pfx) + 1:-1]
             if '"' not in inner and "'" not in inner: cands.insert(0, f'{b_pfx}"{inner}"')
         for cand in cands:
-            if ok(cand): return cand, False
+            if _same_expr(cand, orig_dump): return cand, False
         return None, False
     if isinstance(node, ast.JoinedStr):
         lit = "".join(c.value for c in node.values if isinstance(c, ast.Constant) and isinstance(c.value, str))
         is_ml = "\n" in lit.strip("\n")
+        def fval(v):
+            u = ast.unparse(ast.JoinedStr([v]))
+            return u[4:-3] if u[1:4] in ('"""', "'''") else u[2:-1]
+        if any_raw:
+            body = "".join(v.value.replace("{", "{{").replace("}", "}}") if isinstance(v, ast.Constant) else fval(v) for v in node.values)
+            delims = [q * 3 for q in qs] if is_ml else [*qs, *(q * 3 for q in qs)]
+            for delim in delims:
+                cand = f"rf{delim}{body}{delim}"
+                if _same_expr(cand, orig_dump): return cand, is_ml
+            if all_raw: return None, is_ml
         if not is_ml:
             cand = ast.unparse(node)
-            return (cand, False) if ok(cand) else (None, False)
+            return (cand, False) if _same_expr(cand, orig_dump) else (None, False)
         for q in qs:
-            parts = []
-            for v in node.values:
-                if isinstance(v, ast.Constant): parts.append(_triple_body(v.value, q).replace("{", "{{").replace("}", "}}"))
-                else:
-                    u = ast.unparse(ast.JoinedStr([v]))
-                    parts.append(u[4:-3] if u[1:4] in ('"""', "'''") else u[2:-1])
-            cand = f"f{q * 3}{''.join(parts)}{q * 3}"
-            if ok(cand): return cand, True
+            body = "".join(_triple_body(v.value, q).replace("{", "{{").replace("}", "}}") if isinstance(v, ast.Constant) else fval(v) for v in node.values)
+            cand = f"f{q * 3}{body}{q * 3}"
+            if _same_expr(cand, orig_dump): return cand, True
         return None, True
     return None, False
 
