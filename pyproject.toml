@@ -31,6 +31,7 @@ chkstyle = "chkstyle.core:cli"
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/fastaistyle"
 
+Documentation = "https://AnswerDotAI.github.io/fastaistyle/"
 [tool.setuptools.dynamic]
 version = { attr = "chkstyle.__version__" }
 
