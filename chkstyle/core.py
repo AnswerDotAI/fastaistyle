@@ -19,7 +19,7 @@ __all__ = [
     "token_line_infos", "unused_import_items",
     "line_len_without_spans", "should_skip_file", "suppressed_lines", "node_suppressed_lines",
     "source_issues", "fix_source", "check_source", "check_file", "fix_file",
-    "check_notebook", "fix_notebook", "check_path", "fix_path", "main", "cli",
+    "check_nb", "fix_nb", "check_notebook", "fix_notebook", "check_path", "fix_path", "main", "cli",
 ]
 
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".venv", "venv", "dist", "build"}
@@ -807,8 +807,9 @@ def _suite_items(node) -> list:
             ("except", handler, handler.body) for handler in node.handlers]
     return []
 
-def source_issues(source: str, path: str, check_unused: bool=True) -> list[Issue]:
+def source_issues(source: str, path: str, check_unused: bool=True, skip_generated: bool=True) -> list[Issue]:
     "Collect style issues and optional fixes from source."
+    if skip_generated and _is_generated(source): return []
     ctx, issues = _source_ctx(source, path)
     if ctx is None: return issues
     split_issues, split_ranges = _split_string_issues(ctx)
@@ -866,16 +867,14 @@ def _is_generated(source: str) -> bool:
 
 def check_file(path: str) -> list[tuple]:
     "Check Python file for style violations. nbdev-generated modules are skipped."
-    with open(path, encoding="utf-8") as f: source = f.read()
-    return [] if _is_generated(source) else check_source(source, path)
+    return check_source(Path(path).read_text(encoding="utf-8"), path)
 
 def fix_file(path: str, selected: set[str]) -> bool:
     "Fix Python file in place. nbdev-generated modules are skipped."
-    with open(path, encoding="utf-8") as f: source = f.read()
-    if _is_generated(source): return False
-    fixed, changes = fix_source(source, path, selected)
+    p = Path(path)
+    fixed, changes = fix_source(p.read_text(encoding="utf-8"), path, selected)
     if not changes: return False
-    with open(path, "w", encoding="utf-8") as f: f.write(fixed)
+    p.write_text(fixed, encoding="utf-8")
     return True
 
 
@@ -907,7 +906,7 @@ def _cell_issues(source, path, check_unused=False, masked=None):
     offsets = _line_offsets(source)
     protected = {i for i, (a, b) in enumerate(zip(original, masked)) if a.rstrip("\r\n") != b}
     parsed = "".join(b + a[len(a.rstrip("\r\n")):] for a, b in zip(original, masked))
-    issues = source_issues(parsed, path, check_unused)
+    issues = source_issues(parsed, path, check_unused, skip_generated=False)
     def touches_command(issue):
         for i in protected:
             if issue.lineno - 1 <= i < issue.lineno - 1 + max(1, len(issue.lines)): return True
@@ -1093,9 +1092,8 @@ def _check_notebook_narrative(cells: list[dict], has_exp: bool, path: str, viola
                 _narr_issue(c, _first_code_lineno(c), "example-run",
                     f"more than {MAX_EXAMPLE_RUN} example cells in a row", "introduce what the examples show in markdown", violations)
 
-def check_notebook(path: str) -> list[tuple]:
-    "Check Jupyter notebook for style violations."
-    nb = read_nb(path)
+def check_nb(nb, path: str = "notebook.ipynb") -> list[tuple]:
+    "Check an in-memory Jupyter notebook for style violations."
     cells, narr_cells, has_exp = _notebook_cells(nb, path)
     violations = [issue.violation() for cell in cells if not cell["skip"]
         for issue in _cell_issues(cell["original"], cell["path"], masked=cell["lines"])]
@@ -1104,15 +1102,24 @@ def check_notebook(path: str) -> list[tuple]:
     _check_notebook_narrative(narr_cells, has_exp, path, violations)
     return violations
 
-def fix_notebook(path: str, selected: set[str]) -> bool:
-    "Fix notebook code cells in place."
-    nb, changed = read_nb(path), False
+def check_notebook(path: str) -> list[tuple]:
+    "Check Jupyter notebook for style violations."
+    return check_nb(read_nb(path), path)
+
+def fix_nb(nb, selected: set[str], path: str = "notebook.ipynb") -> bool:
+    "Fix notebook code cells in place, returning True if any cell changed."
+    changed = False
     for cell in nb.cells:
         if cell.cell_type != "code": continue
         fixed, changes = fix_source(cell.source, f"{path}:cell[{cell.get('id', 'unknown')}]", selected - {"unused-import"}, notebook=True)
         if not changes: continue
         cell.source, changed = fixed, True
-    if not changed: return False
+    return changed
+
+def fix_notebook(path: str, selected: set[str]) -> bool:
+    "Fix notebook code cells in place."
+    nb = read_nb(path)
+    if not fix_nb(nb, selected, path): return False
     write_nb(nb, path)
     return True
 
