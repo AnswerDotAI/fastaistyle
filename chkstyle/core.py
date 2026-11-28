@@ -1,7 +1,26 @@
-import ast, functools, io, json, keyword, math, os, re, symtable, sys, tokenize, tomllib, warnings
+import ast, functools, io, keyword, math, os, re, sys, tokenize, warnings
 from dataclasses import dataclass
-from fastcore.nbio import mk_cell
+from pathlib import Path
+from fastcore.nbio import read_nb, write_nb
+from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
+from fastcore.xdg import xdg_config_home
+from fastcore.xtras import find_file_parents
 from rgapi import fd
+
+__all__ = [
+    "SKIP_DIRS", "WRAP_WIDTH", "MAX_LINE_LEN", "COMBINE_WIDTH", "UNUSED_IMPORT_HINT",
+    "NB_EXPORT_KEYS", "NB_MIX_EXEMPT_KEYS", "ALL_RULES", "STRING_PART_TYPES", "NB_NARRATIVE_RULES",
+    "MAX_CELL_DEFS", "MAX_EXPORT_CELL_LINES", "MAX_EXAMPLE_CELL_LINES", "MAX_IMPLEMENTATION_SCORE",
+    "MAX_EXAMPLE_RUN", "SUPPORTED_FIX_RULES", "COMPOUND_NODES", "Issue", "SourceCtx",
+    "user_config", "load_config", "iter_py_files", "dict_keyword_keys", "is_docstring_stmt",
+    "get_source_segment", "segment_lines", "node_lines", "first_line_indent", "combined_len",
+    "line_indent", "is_inefficient_multiline", "suite_len", "find_suite_header", "with_hint",
+    "filter_violations", "max_subscript_depth", "class_annassigns", "ignored_line_len_token_spans",
+    "token_line_infos", "unused_import_items",
+    "line_len_without_spans", "should_skip_file", "suppressed_lines", "node_suppressed_lines",
+    "source_issues", "fix_source", "check_source", "check_file", "fix_file",
+    "check_notebook", "fix_notebook", "check_path", "fix_path", "main", "cli",
+]
 
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".venv", "venv", "dist", "build"}
 WRAP_WIDTH = 120
@@ -13,10 +32,11 @@ NB_MIX_EXEMPT_KEYS = {"export", "exports", "exporti", "exec_doc"}
 ALL_RULES = "all"
 _FSTART, _FEND, _TSTART, _TEND = (getattr(tokenize, n, None) for n in ("FSTRING_START", "FSTRING_END", "TSTRING_START", "TSTRING_END"))
 STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_END", "TSTRING_MIDDLE", "TSTRING_END") if hasattr(tokenize, n)}
+_LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | {t for t in (_FSTART, _TSTART) if t} | STRING_PART_TYPES
 NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
-SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body split-string-literal unused-import".split())
+SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
 COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
     ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -32,13 +52,9 @@ class Issue:
 class SourceCtx:
     "Parsed source plus derived checker/fixer state."
     source: str; path: str; lines: list[str]; source_lines: list[str]; tree: object; offsets: list[int]
-    suppressed: set[int]; str_spans: dict; line_infos: dict; class_fields: set
+    tokens: list; comments: dict[int, str]; suppressed: set[int]; str_spans: dict; line_infos: dict; class_fields: set
 
 _LIST_KEYS = ("skip_paths", "ignore", "fix")
-
-def _read_toml(path):
-    if not os.path.exists(path): return {}
-    with open(path, "rb") as f: return tomllib.load(f)
 
 def _norm_keys(cfg: dict) -> dict:
     "Fold the `skip-paths` spelling into `skip_paths`."
@@ -48,11 +64,13 @@ def _norm_keys(cfg: dict) -> dict:
 
 def user_config() -> dict:
     "Settings shared by every project: `$XDG_CONFIG_HOME/chkstyle/config.toml`, `~/.config` by default."
-    return _norm_keys(_read_toml(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "chkstyle", "config.toml")))
+    p = xdg_config_home() / "chkstyle" / "config.toml"
+    return _norm_keys(p.read_toml() if p.is_file() else {})
 
 def load_config(root="."):
     "Config from `root`'s pyproject.toml, added to the user config: lists concatenate, skip regexes join, other keys take the project's value."
-    user, proj = user_config(), _norm_keys(_read_toml(os.path.join(root, "pyproject.toml")).get("tool", {}).get("chkstyle", {}))
+    p = Path(root) / "pyproject.toml"
+    user, proj = user_config(), _norm_keys((p.read_toml() if p.is_file() else {}).get("tool", {}).get("chkstyle", {}))
     cfg = {**user, **proj}
     for k in _LIST_KEYS:
         if k in user and k in proj: cfg[k] = _as_list(user[k]) + _as_list(proj[k])
@@ -67,13 +85,11 @@ def iter_py_files(root: str, skip_path_re=None, skip_paths=None):
     "Iter py and ipynb files, respecting `.gitignore` and configured skips."
     if not os.path.isdir(root): return
     skips = [p for item in _as_list(skip_paths) if (p := _norm_skip(item))]
+    pat = skip_path_re.pattern if hasattr(skip_path_re, "pattern") else skip_path_re
     root_abs = os.path.abspath(root)
-    for path in sorted(fd(root=root, ext=["py", "ipynb"], skip_dir=sorted(SKIP_DIRS | set(skips)), exclude=skips or None)):
+    for path in sorted(fd(root=root, ext=["py", "ipynb"], skip_dir=sorted(SKIP_DIRS | set(skips)), exclude=skips or None, skip_path_re=pat)):
         if path.is_symlink(): continue
-        rel_os = os.path.relpath(path, root_abs)
-        rel = rel_os.replace(os.sep, "/")
-        if skip_path_re and (skip_path_re.match(rel) or any(skip_path_re.match(part) for part in rel.split("/"))): continue
-        yield os.path.join(root, rel_os)
+        yield os.path.join(root, os.path.relpath(path, root_abs))
 
 def dict_keyword_keys(node) -> list[str] | None:
     "Dict keys that can be represented as kwargs."
@@ -116,19 +132,11 @@ def first_line_indent(lines: list[str], lineno: int | None) -> int:
 
 def combined_len(seg_lines: list[str], indent: int) -> int: return sum(len(line.strip()) for line in seg_lines) + indent
 
-def _has_trailing_comment(line: str) -> bool:
-    "Check if line has a trailing comment (# not at start of stripped content)."
-    return not line.lstrip().startswith("#") and "#" in line
-
-def _has_comment(line: str) -> bool:
-    "Check if line has a comment (conservative: also matches `#` inside strings)."
-    return "#" in line
-
 def line_indent(line: str) -> int: return len(line) - len(line.lstrip())
 
-def is_inefficient_multiline(seg_lines: list[str], indent: int) -> bool:
+def is_inefficient_multiline(seg_lines: list[str], indent: int, has_comment: bool | None = None) -> bool:
     if len(seg_lines) <= 1: return False
-    if any(_has_comment(line) for line in seg_lines): return False
+    if has_comment if has_comment is not None else any("#" in line for line in seg_lines): return False
     total = combined_len(seg_lines, indent)
     needed = math.ceil(total / WRAP_WIDTH)
     return needed < len(seg_lines)
@@ -184,15 +192,16 @@ def _has_pragma(line, pragma):
     comment_idx = line.find('#')
     return comment_idx != -1 and comment_idx < idx
 
-_LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | {v for t in ('FSTRING_START', 'FSTRING_MIDDLE', 'FSTRING_END') if (v := getattr(tokenize, t, None))}
+def _tokenize(source: str) -> list:
+    try: return list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError): return []
 
+def _line_comments(tokens: list) -> dict[int, str]: return {t.start[0]: t.string for t in tokens if t.type == tokenize.COMMENT}
 
-def ignored_line_len_token_spans(source: str, lines: list[str]) -> dict:
+def ignored_line_len_token_spans(source: str, lines: list[str], tokens: list | None = None) -> dict:
     "Return line->column spans ignored for line length."
     spans = {}
-    try: tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-    except tokenize.TokenError: return spans
-    for tok in tokens:
+    for tok in (_tokenize(source) if tokens is None else tokens):
         if tok.type not in _LEN_EXEMPT_TOKS: continue
         srow, scol = tok.start
         erow, ecol = tok.end
@@ -205,13 +214,11 @@ def ignored_line_len_token_spans(source: str, lines: list[str]) -> dict:
         spans.setdefault(erow, []).append((0, ecol))
     return spans
 
-def token_line_infos(source: str) -> dict:
+def token_line_infos(source: str, tokens: list | None = None) -> dict:
     "Return line start bracket stack and code tokens."
     infos, stack = {}, []
-    try: tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-    except tokenize.TokenError: return infos
     skip = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER}
-    for tok in tokens:
+    for tok in (_tokenize(source) if tokens is None else tokens):
         row = tok.start[0]
         info = infos.setdefault(row, {"stack": tuple(stack), "tokens": []})
         if tok.type in skip: continue
@@ -219,95 +226,6 @@ def token_line_infos(source: str) -> dict:
         if tok.type == tokenize.OP and tok.string in "([{": stack.append(row)
         elif tok.type == tokenize.OP and tok.string in ")]}" and stack: stack.pop()
     return infos
-
-def _sym_scope_kind(tab) -> str:
-    "Normalize symtable scope kinds."
-    kind = tab.get_type()
-    return "lambda" if kind == "function" and tab.get_name() == "lambda" else kind
-
-def _scope_key(kind: str, name: str, lineno: int) -> tuple[str, str, int]: return kind, name, lineno
-
-def _scope_bindings(tab) -> set[str]:
-    return {sym.get_name() for sym in tab.get_symbols() if sym.is_local() or sym.is_imported() or sym.is_parameter() or sym.is_assigned() or sym.is_namespace()}
-
-def _scope_globals(tab) -> set[str]: return {sym.get_name() for sym in tab.get_symbols() if hasattr(sym, "is_declared_global") and sym.is_declared_global()}
-
-def _scope_nonlocals(tab) -> set[str]: return {sym.get_name() for sym in tab.get_symbols() if sym.is_nonlocal()}
-
-def _new_scope(kind: str, name: str, lineno: int, parent=None, **kw):
-    "Scope metadata dict."
-    return dict(kind=kind, name=name, lineno=lineno, parent=parent, bindings=set(), globals=set(), nonlocals=set(),
-        imports=[], used=set(), free=set(), children={}, kids=[]) | kw
-
-def _build_scope_tree(tab, parent=None):
-    "Build scope metadata tree from symtable."
-    info = _new_scope(_sym_scope_kind(tab), tab.get_name(), tab.get_lineno(), parent, bindings=_scope_bindings(tab),
-        globals=_scope_globals(tab), nonlocals=_scope_nonlocals(tab))
-    for child in tab.get_children():
-        child_info = _build_scope_tree(child, info)
-        info["kids"].append(child_info)
-        info["children"].setdefault(_scope_key(child_info["kind"], child_info["name"], child_info["lineno"]), []).append(child_info)
-    return info
-
-def _root_scope(scope):
-    while scope["parent"] is not None: scope = scope["parent"]
-    return scope
-
-def _next_closure_scope(scope):
-    scope = scope["parent"]
-    while scope is not None and scope["kind"] == "class": scope = scope["parent"]
-    return scope
-
-def _resolve_nonlocal(scope, name: str):
-    scope = _next_closure_scope(scope)
-    while scope is not None and scope["kind"] != "module":
-        if name in scope["bindings"]: return scope
-        scope = _next_closure_scope(scope)
-    return None
-
-def _resolve_name(scope, name: str):
-    "Resolve a load name to the scope that binds it."
-    start,cur = scope,scope
-    while cur is not None:
-        if cur["kind"] in {"function", "lambda", "comp"}:
-            if name in cur["globals"]: return _root_scope(cur)
-            if name in cur["nonlocals"]: return _resolve_nonlocal(cur, name)
-            if name in cur["bindings"]: return cur
-            cur = _next_closure_scope(cur)
-            continue
-        if cur["kind"] == "class":
-            if cur is start and name in cur["bindings"]: return cur
-            cur = cur["parent"]
-            continue
-        return cur if name in cur["bindings"] else None
-    return None
-
-def _bind_names(node, names: set[str]):
-    "Collect bound names from a target."
-    if isinstance(node, ast.Name): names.add(node.id)
-    elif isinstance(node, (ast.List, ast.Tuple)):
-        for o in node.elts: _bind_names(o, names)
-    elif isinstance(node, ast.Starred): _bind_names(node.value, names)
-
-def _literal_strs(node):
-    "Extract literal string names from __all__-like expressions."
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        if not all(isinstance(o, ast.Constant) and isinstance(o.value, str) for o in node.elts): return None
-        return [o.value for o in node.elts]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left,right = _literal_strs(node.left),_literal_strs(node.right)
-        return None if left is None or right is None else left + right
-    return None
-
-def exported_names(tree) -> set[str]:
-    "Names exported through a simple static __all__."
-    res = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
-            if vals := _literal_strs(node.value): res.update(vals)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__" and isinstance(node.op, ast.Add):
-            if vals := _literal_strs(node.value): res.update(vals)
-    return res
 
 def _import_name(alias, from_import: bool=False) -> str:
     "Bound name for an import alias."
@@ -320,127 +238,28 @@ def _all_args(args) -> list:
     "All arg nodes of a function, including vararg/kwarg."
     return args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg]
 
-class _UnusedImportVisitor(ast.NodeVisitor):
-    "Track imported names that are referenced."
-    def __init__(self, scope): self.scope = scope
-
-    def _child_scope(self, kind: str, name: str, lineno: int):
-        kids = self.scope["children"].get(_scope_key(kind, name, lineno), [])
-        if kids: return kids.pop(0)
-        return _new_scope(kind, name, lineno, self.scope)
-
-    def _visit_args(self, args):
-        for o in args.defaults + args.kw_defaults:
-            if o is not None: self.visit(o)
-        for arg in _all_args(args):
-            if arg.annotation is not None: self.visit(arg.annotation)
-
-    def _push(self, scope):
-        old,self.scope = self.scope,scope
-        return old
-
-    def _pop(self, old): self.scope = old
-
-    def _visit_function(self, node, kind: str):
-        for o in node.decorator_list: self.visit(o)
-        self._visit_args(node.args)
-        if getattr(node, "returns", None) is not None: self.visit(node.returns)
-        old = self._push(self._child_scope(kind, node.name, node.lineno))
-        for stmt in node.body: self.visit(stmt)
-        self._pop(old)
-
-    def _visit_comp(self, node, *parts):
-        if not node.generators:
-            for o in parts: self.visit(o)
-            return
-        first = node.generators[0]
-        self.visit(first.iter)
-        comp = _new_scope("comp", "comp", node.lineno, self.scope)
-        old = self._push(comp)
-        _bind_names(first.target, comp["bindings"])
-        for o in first.ifs: self.visit(o)
-        for gen in node.generators[1:]:
-            self.visit(gen.iter)
-            _bind_names(gen.target, comp["bindings"])
-            for o in gen.ifs: self.visit(o)
-        for o in parts: self.visit(o)
-        self._pop(old)
-
-    def visit_Import(self, node): self.scope["imports"].append((node, [_import_name(o) for o in node.names]))
-
-    def visit_ImportFrom(self, node):
-        if node.module == "__future__": return
-        names = [_import_name(o, from_import=True) for o in node.names if o.name != "*"]
-        if names: self.scope["imports"].append((node, names))
-
-    def visit_Name(self, node):
-        if not isinstance(node.ctx, ast.Load): return
-        scope = _resolve_name(self.scope, node.id)
-        if scope and node.id in scope["bindings"]:
-            if any(name == node.id for _node,names in scope["imports"] for name in names): scope["used"].add(node.id)
-            return
-        self.scope["free"].add(node.id)
-
-    def visit_FunctionDef(self, node): self._visit_function(node, "function")
-    def visit_AsyncFunctionDef(self, node): self._visit_function(node, "function")
-
-    def visit_ClassDef(self, node):
-        for o in node.decorator_list: self.visit(o)
-        for o in node.bases: self.visit(o)
-        for o in node.keywords: self.visit(o)
-        old = self._push(self._child_scope("class", node.name, node.lineno))
-        for stmt in node.body: self.visit(stmt)
-        self._pop(old)
-
-    def visit_Lambda(self, node):
-        self._visit_args(node.args)
-        old = self._push(self._child_scope("lambda", "lambda", node.lineno))
-        self.visit(node.body)
-        self._pop(old)
-
-    def visit_ListComp(self, node): self._visit_comp(node, node.elt)
-    def visit_SetComp(self, node): self._visit_comp(node, node.elt)
-    def visit_GeneratorExp(self, node): self._visit_comp(node, node.elt)
-    def visit_DictComp(self, node): self._visit_comp(node, node.key, node.value)
-
-def _analyze_usage(source: str, tree, path: str):
-    "Build scope tree populated with import and free-name usage."
-    root = _build_scope_tree(symtable.symtable(source, _base_path(path), "exec"))
-    _UnusedImportVisitor(root).visit(tree)
-    return root
-
-def _collect_scope_names(scope, key: str) -> set[str]:
-    "Collect a set-valued field from a scope tree."
-    names = set(scope[key])
-    for child in scope["kids"]: names.update(_collect_scope_names(child, key))
-    return names
-
-def _unused_import_items(scope, exports: set[str], items: list[tuple]):
-    "Collect unused imports from a scope tree."
-    keep = exports if scope["kind"] == "module" else set()
-    for node,names in scope["imports"]:
-        unused = [name for name in names if name not in scope["used"] and name not in keep]
-        if unused: items.append((node, unused, scope["kind"]))
-    for child in scope["kids"]: _unused_import_items(child, exports, items)
-
-def unused_import_items(source: str, tree, path: str) -> list[tuple]:
-    "Return unused import items, excluding package __init__.py re-export patterns."
+def unused_import_items(tree, path: str) -> list[tuple]:
+    "Return unused import `(node, names, kind)` tuples, excluding package `__init__.py`."
     if os.path.basename(_base_path(path)) == "__init__.py": return []
-    items = []
-    _unused_import_items(_analyze_usage(source, tree, path), exported_names(tree), items)
-    return items
+    by_node = {}
+    for scope in Checker(tree, filename=_base_path(path)).deadScopes:
+        if isinstance(scope, ClassScope): continue
+        kind = "module" if isinstance(scope, ModuleScope) else "function"
+        ab = scope.get("__all__")
+        keep = set(ab.names) if isinstance(ab, ExportBinding) else set()
+        for v in scope.values():
+            if isinstance(v, Importation) and not isinstance(v, StarImportation) and not v.used and v.name not in keep:
+                by_node.setdefault(v.source, [v.source, [], kind])[1].append(v.name)
+    return sorted((tuple(x) for x in by_node.values()), key=lambda x: x[0].lineno)
 
-def free_load_names(source: str, tree, path: str) -> set[str]:
-    "Return unresolved loaded names."
-    return _collect_scope_names(_analyze_usage(source, tree, path), "free")
-
-def _is_short_single_import(node, lines: list[str]) -> bool:
+def _is_short_single_import(node, lines: list[str], comments: dict[int, str] | None = None) -> bool:
     "Check if node is a short single-module import."
     if not isinstance(node, ast.Import): return False
     if getattr(node, "end_lineno", node.lineno) != node.lineno or len(node.names) != 1: return False
     line = lines[node.lineno - 1].rstrip("\n")
     if not line.strip().startswith("import "): return False
-    return len(line) < 50 and not _has_trailing_comment(line)
+    has_c = (node.lineno in comments) if comments is not None else ("#" in line)
+    return len(line) < 50 and not has_c
 
 def _import_names_src(nodes: list, lines: list[str]) -> str:
     "Joined module names for a run of import statements."
@@ -464,23 +283,22 @@ def line_len_without_spans(line: str, spans: list[tuple]) -> int:
 
 def should_skip_file(lines: list[str]) -> bool: return any(_has_pragma(line, "chkstyle: skip") for line in lines[:5])
 
-def suppressed_lines(lines: list[str]) -> set[int]:
-    suppressed = set()
-    off = False
-    ignore_next = False
+def _line_has_pragma(line: str, lineno: int, pragma: str, comments: dict[int, str] | None) -> bool:
+    return (pragma in comments.get(lineno, "")) if comments is not None else _has_pragma(line, pragma)
+
+def suppressed_lines(lines: list[str], comments: dict[int, str] | None = None) -> set[int]:
+    suppressed, off, ignore_next = set(), False, False
     for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if _has_pragma(line, "chkstyle: on"):
-            off = False
-            ignore_next = False
+        if _line_has_pragma(line, lineno, "chkstyle: on", comments):
+            off = ignore_next = False
             continue
-        if _has_pragma(line, "chkstyle: off"):
-            off = True
-            ignore_next = False
+        if _line_has_pragma(line, lineno, "chkstyle: off", comments):
+            off, ignore_next = True, False
             suppressed.add(lineno)
             continue
         if off: suppressed.add(lineno)
-        if _has_pragma(line, "chkstyle: ignore"):
+        if _line_has_pragma(line, lineno, "chkstyle: ignore", comments):
             if stripped.startswith("#"): ignore_next = True
             else: suppressed.add(lineno)
         elif ignore_next and stripped and not stripped.startswith("#"):
@@ -488,9 +306,10 @@ def suppressed_lines(lines: list[str]) -> set[int]:
             ignore_next = False
     return suppressed
 
-def node_suppressed_lines(lines: list[str], tree) -> set[int]:
+def node_suppressed_lines(lines: list[str], tree, comments: dict[int, str] | None = None) -> set[int]:
     "Lines covered by nodes starting on a `chkstyle: ignore-node` line (a comment-only pragma marks the next line)."
-    marked = {i + line.strip().startswith("#") for i, line in enumerate(lines, start=1) if _has_pragma(line, "chkstyle: ignore-node")}
+    marked = {i + line.strip().startswith("#") for i, line in enumerate(lines, start=1)
+        if _line_has_pragma(line, i, "chkstyle: ignore-node", comments)}
     if not marked: return set()
     spans = [(n.lineno, n.end_lineno) for n in ast.walk(tree) if getattr(n, "lineno", None) in marked and getattr(n, "end_lineno", None)]
     return {i for s, e in spans for i in range(s, e + 1)}
@@ -528,9 +347,10 @@ def _line_body(line: str) -> str:
     "Line without ending."
     return line.removesuffix("\n").removesuffix("\r")
 
-def _has_comments(lines: list[str]) -> bool:
-    "Check if any line has a comment."
-    return any(_has_comment(line) for line in lines)
+def _span_has_comment(ctx: SourceCtx, start: int, end: int | None = None) -> bool:
+    return any(i in ctx.comments for i in range(start, (start if end is None else end) + 1))
+
+def _node_has_comment(ctx: SourceCtx, node) -> bool: return _span_has_comment(ctx, node.lineno, getattr(node, "end_lineno", node.lineno))
 
 def _apply_edits(source: str, edits: list) -> str:
     "Apply non-overlapping source edits from bottom to top."
@@ -561,10 +381,12 @@ def _source_ctx(source: str, path: str) -> tuple[SourceCtx | None, list[Issue]]:
     try: tree = ast.parse(source, filename=path)
     except SyntaxError as e: return None, [Issue("syntax-error", path, e.lineno or 1, f"syntax error: {e.msg}", [])]
     source_lines = source.splitlines(True)
-    suppressed = suppressed_lines(lines) | _all_assign_lines(tree) | node_suppressed_lines(lines, tree)
+    tokens = _tokenize(source)
+    comments = _line_comments(tokens)
+    suppressed = suppressed_lines(lines, comments) | _all_assign_lines(tree) | node_suppressed_lines(lines, tree, comments)
     offsets = _line_offsets(source)
-    ctx = SourceCtx(source, path, lines, source_lines, tree, offsets, suppressed, ignored_line_len_token_spans(source, lines),
-        token_line_infos(source), class_annassigns(tree))
+    ctx = SourceCtx(source, path, lines, source_lines, tree, offsets, tokens, comments, suppressed,
+        ignored_line_len_token_spans(source, lines, tokens), token_line_infos(source, tokens), class_annassigns(tree))
     return ctx, []
 
 def _new_issue(ctx: SourceCtx, rule: str, lineno: int, msg: str, lines: list[str], edit=None) -> Issue | None:
@@ -652,7 +474,7 @@ def _single_docstring_issue(ctx: SourceCtx, stmt) -> Issue | None:
     if "\n" in doc: return None
     seg = get_source_segment(ctx.source, stmt) or ""
     if not re.match(r'^[ \t]*[rRuUbBfF]*\"\"\"', seg): return None
-    edit = None if _has_comments(segment_lines(ctx.source, stmt)) else _node_edit(ctx, stmt, repr(doc))
+    edit = None if _node_has_comment(ctx, stmt) else _node_edit(ctx, stmt, repr(doc))
     msg = with_hint("single-line docstring uses triple quotes", "use single quotes or double quotes for one-line docstrings")
     return _new_issue(ctx, "single-line-docstring", stmt.lineno, msg, node_lines(ctx.source, ctx.lines, stmt), edit)
 
@@ -661,7 +483,7 @@ def _dict_issue(ctx: SourceCtx, node) -> Issue | None:
     if len(node.keys) < 3 or not dict_keyword_keys(node): return None
     edit = None
     seg_lines = segment_lines(ctx.source, node)
-    if not _has_comments(seg_lines):
+    if not _node_has_comment(ctx, node):
         repl = _dict_fix_src(node, ctx.source, first_line_indent(ctx.lines, node.lineno))
         if repl: edit = _node_edit(ctx, node, repl)
     msg = with_hint("dict literal with 3+ identifier keys", "prefer dict(a=a, b=b, c=c) when keys are identifiers")
@@ -671,7 +493,7 @@ def _lhs_issue(ctx: SourceCtx, node) -> Issue | None:
     "Issue for lhs assignment annotation."
     if node in ctx.class_fields: return None
     edit = None
-    if node.value is not None and not _has_comments(segment_lines(ctx.source, node)):
+    if node.value is not None and not _node_has_comment(ctx, node):
         target, value = get_source_segment(ctx.source, node.target), get_source_segment(ctx.source, node.value)
         if target and value: edit = _node_edit(ctx, node, f"{target.strip()} = {value.strip()}")
     msg = with_hint("lhs assignment annotation", "move the type hint to function signatures; keep plain assignments in normal code")
@@ -686,10 +508,10 @@ def _from_import_issue(ctx: SourceCtx, node) -> Issue | None:
     edit = None
     if total_len <= COMBINE_WIDTH:
         repl = _from_import_src(node)
-        if not _has_comments(import_lines) and first_line_indent(ctx.lines, node.lineno) + len(repl) <= COMBINE_WIDTH: edit = _node_edit(ctx, node, repl)
+        if not _node_has_comment(ctx, node) and first_line_indent(ctx.lines, node.lineno) + len(repl) <= COMBINE_WIDTH: edit = _node_edit(ctx, node, repl)
         msg = with_hint("multi-line from-import", "use a single-line import when it fits")
         return _new_issue(ctx, "multi-line-from-import", node.lineno, msg, import_lines, edit)
-    if not is_inefficient_multiline(import_lines, first_line_indent(ctx.lines, node.lineno)): return None
+    if not is_inefficient_multiline(import_lines, first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)): return None
     msg = with_hint("inefficient multi-line from-import", "condense to fewer lines")
     return _new_issue(ctx, "inefficient-multiline-from-import", node.lineno, msg, import_lines)
 
@@ -700,7 +522,7 @@ def _multiline_sig_issue(ctx: SourceCtx, node) -> Issue | None:
     if not start or not body_start or body_start <= start: return None
     seg_lines = [ctx.lines[i - 1].rstrip("\n") for i in range(start, body_start)]
     if any(line.lstrip().startswith("@") for line in seg_lines[1:]): return None
-    if not is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, start)): return None
+    if not is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, start), _span_has_comment(ctx, start, body_start - 1)): return None
     msg = with_hint("inefficient multiline signature/header", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return _new_issue(ctx, "inefficient-multiline-signature", start, msg, seg_lines)
 
@@ -730,9 +552,10 @@ def _multiline_expr_issue(ctx: SourceCtx, node, split_ranges=()) -> Issue | None
     if any(s <= node.lineno and node.end_lineno <= e for s, e in split_ranges): return None
     seg_lines = segment_lines(ctx.source, node)
     if not seg_lines or len(seg_lines) <= 1: return None
-    if not is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, node.lineno)): return None
+    has_comment = _node_has_comment(ctx, node)
+    if not is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, node.lineno), has_comment): return None
     edit = None
-    if not _has_comments(seg_lines):
+    if not has_comment:
         indent = first_line_indent(ctx.lines, node.lineno)
         repl = _join_expr_lines(seg_lines, node)
         if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
@@ -747,7 +570,7 @@ def _annotation_issues(ctx: SourceCtx, node, check_nested: bool=False) -> list[I
     if node is None: return issues
     if getattr(node, "end_lineno", node.lineno) > node.lineno:
         seg_lines = segment_lines(ctx.source, node)
-        if is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, node.lineno)):
+        if is_inefficient_multiline(seg_lines, first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)):
             msg = with_hint("inefficient multiline annotation", "condense to fewer lines or extract part of the type into a named alias")
             _append_issue(issues, _new_issue(ctx, "inefficient-multiline-annotation", node.lineno, msg, seg_lines))
     if not check_nested: return issues
@@ -761,9 +584,9 @@ def _annotation_issues(ctx: SourceCtx, node, check_nested: bool=False) -> list[I
 def _unused_import_issues(ctx: SourceCtx) -> list[Issue]:
     "Issues for unused imports."
     issues = []
-    for node,unused,_kind in unused_import_items(ctx.source, ctx.tree, ctx.path):
+    for node,unused,_kind in unused_import_items(ctx.tree, ctx.path):
         edit = None
-        if getattr(node, "end_lineno", node.lineno) == node.lineno and not _has_comment(ctx.lines[node.lineno - 1]):
+        if getattr(node, "end_lineno", node.lineno) == node.lineno and not _span_has_comment(ctx, node.lineno):
             aliases = [alias for alias in node.names if _import_name(alias, isinstance(node, ast.ImportFrom)) not in unused]
             start,end = _line_span(ctx.source_lines, ctx.offsets, node.lineno)
             if aliases:
@@ -790,7 +613,7 @@ def _short_import_issues(ctx: SourceCtx) -> list[Issue]:
         msg = with_hint("consecutive short imports", "combine consecutive short imports onto one line: `import a, b`")
         _append_issue(issues, _new_issue(ctx, "consecutive-short-imports", run[0].lineno, msg, import_lines, (start, end, repl)))
     for node in imports:
-        if not _is_short_single_import(node, ctx.lines) or node.lineno in ctx.suppressed:
+        if not _is_short_single_import(node, ctx.lines, ctx.comments) or node.lineno in ctx.suppressed:
             flush()
             run = []
             continue
@@ -821,189 +644,73 @@ def _closer_drops_comma(ctx: SourceCtx, opener_row: int, closer: str) -> bool:
     prev = toks[idxs[-1] - 1]
     return prev.string in ")]" or (prev.type == tokenize.NAME and not keyword.iskeyword(prev.string))
 
-_STR_KINDS = {"str", "fstr", "tstr"}
-def _str_prefix(s: str) -> str: return re.match(r"[a-zA-Z]*", s).group()
-def _tok_off(ctx: SourceCtx, pos: tuple) -> int: return ctx.offsets[pos[0] - 1] + pos[1]
-def _unescape_quotes(body: str, q: str) -> str: return re.sub(r"(?<!\\)((?:\\\\)*)\\" + q, r"\1" + q, body)
-
-def _triple_body(val: str | bytes, q: str) -> str:
-    "Escape `val` for a triple-quoted literal using quote `q`, preserving real newlines."
-    nl, pfx = (b"\n", 1) if isinstance(val, bytes) else ("\n", 0)
-    lines = [_unescape_quotes((r := repr(part))[pfx + 1:-1], r[pfx]) for part in val.split(nl)]
-    body = "\n".join(lines).replace(q * 3, q * 2 + "\\" + q)
-    return body[:-1] + "\\" + q if body.endswith(q) else body
-
-def _format_split_str(orig_src: str, units: list) -> tuple[str | None, bool]:
-    "Format implicitly concatenated plain/raw/bytes/f-string literals into one literal."
-    try: node = ast.parse(f"(\n{orig_src}\n)", mode="eval").body
-    except SyntaxError: return None, False
-    orig_dump = ast.dump(node)
-    s0 = units[0][1].string
-    q0 = s0[len(_str_prefix(s0))]
-    qs = (q0, "'" if q0 == '"' else '"')
-    pfxs = [_str_prefix(u[1].string).lower() for u in units]
-    all_raw, any_raw = all("r" in p for p in pfxs), any("r" in p for p in pfxs)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
-        val = node.value
-        is_bytes = isinstance(val, bytes)
-        nl, b_pfx = (b"\n", "b") if is_bytes else ("\n", "")
-        is_ml = nl in val.strip(nl)
-        if any_raw:
-            try: text = val.decode("ascii") if is_bytes else val
-            except UnicodeDecodeError: text = None
-            if text is not None:
-                raw_pfx = "rb" if is_bytes else "r"
-                delims = [q * 3 for q in qs] if is_ml else [*qs, *(q * 3 for q in qs)]
-                for delim in delims:
-                    cand = f"{raw_pfx}{delim}{text}{delim}"
-                    if _same_expr(cand, orig_dump): return cand, is_ml
-            if all_raw: return None, is_ml
-        if is_ml:
-            raw_nl = val.decode("latin1") if is_bytes else val
-            for q in sorted(qs, key=lambda q: (q * 3 in raw_nl, raw_nl.endswith(q))):
-                cand = f"{b_pfx}{q * 3}{_triple_body(val, q)}{q * 3}"
-                if _same_expr(cand, orig_dump): return cand, True
-            return None, True
-        r = repr(val)
-        cands = [r]
-        if q0 == '"' and r[len(b_pfx)] == "'":
-            inner = r[len(b_pfx) + 1:-1]
-            if '"' not in inner and "'" not in inner: cands.insert(0, f'{b_pfx}"{inner}"')
-        for cand in cands:
-            if _same_expr(cand, orig_dump): return cand, False
-        return None, False
-    if isinstance(node, ast.JoinedStr):
-        lit = "".join(c.value for c in node.values if isinstance(c, ast.Constant) and isinstance(c.value, str))
-        is_ml = "\n" in lit.strip("\n")
-        def fval(v):
-            u = ast.unparse(ast.JoinedStr([v]))
-            return u[4:-3] if u[1:4] in ('"""', "'''") else u[2:-1]
-        if any_raw:
-            body = "".join(v.value.replace("{", "{{").replace("}", "}}") if isinstance(v, ast.Constant) else fval(v) for v in node.values)
-            delims = [q * 3 for q in qs] if is_ml else [*qs, *(q * 3 for q in qs)]
-            for delim in delims:
-                cand = f"rf{delim}{body}{delim}"
-                if _same_expr(cand, orig_dump): return cand, is_ml
-            if all_raw: return None, is_ml
-        if not is_ml:
-            cand = ast.unparse(node)
-            return (cand, False) if _same_expr(cand, orig_dump) else (None, False)
-        for q in qs:
-            body = "".join(_triple_body(v.value, q).replace("{", "{{").replace("}", "}}") if isinstance(v, ast.Constant) else fval(v) for v in node.values)
-            cand = f"f{q * 3}{body}{q * 3}"
-            if _same_expr(cand, orig_dump): return cand, True
-        return None, True
-    return None, False
-
 def _group_str_items(tokens: list) -> list:
-    "Group raw tokens into flat `(kind, start_tok, end_tok)` tuples, collapsing f/t-string spans."
+    "Collapse f/t-string spans into `('str', start_tok, end_tok)` items."
     items, i, n = [], 0, len(tokens)
     while i < n:
         tok = tokens[i]
-        if tok.type == tokenize.STRING:
-            pfx = _str_prefix(tok.string).lower()
-            items.append(("fstr" if "f" in pfx else ("tstr" if "t" in pfx else "str"), tok, tok))
-            i += 1
-        elif (_FSTART and tok.type == _FSTART) or (_TSTART and tok.type == _TSTART):
-            is_f = tok.type == _FSTART
-            start_t, end_t = (_FSTART, _FEND) if is_f else (_TSTART, _TEND)
+        if (_FSTART and tok.type == _FSTART) or (_TSTART and tok.type == _TSTART):
+            start_t, end_t = (_FSTART, _FEND) if tok.type == _FSTART else (_TSTART, _TEND)
             end_tok, depth, i = tok, 1, i + 1
             while i < n and depth:
                 if tokens[i].type == start_t: depth += 1
                 elif tokens[i].type == end_t: depth -= 1
                 end_tok, i = tokens[i], i + 1
-            items.append(("fstr" if is_f else "tstr", tok, end_tok))
+            items.append(("str", tok, end_tok))
         else:
-            items.append((tok.type, tok, tok))
+            items.append(("str" if tok.type == tokenize.STRING else tok.type, tok, tok))
             i += 1
     return items
 
-def _grouping_parens(items: list, run_start: int, run_end: int):
-    "Return `(open_tok, close_tok, needs_space)` if the run is the sole expression in grouping parens."
-    l, r = run_start - 1, run_end + 1
-    while l >= 0 and items[l][0] == tokenize.NL: l -= 1
-    while r < len(items) and items[r][0] == tokenize.NL: r += 1
-    if l < 0 or r >= len(items) or items[l][0] != tokenize.OP or items[r][0] != tokenize.OP: return None
-    ot, ct = items[l][1], items[r][1]
-    if ot.string != "(" or ct.string != ")": return None
-    p = l - 1
-    while p >= 0 and items[p][0] in (tokenize.NL, tokenize.COMMENT): p -= 1
-    if p < 0: return ot, ct, False
-    if items[p][0] in _STR_KINDS: return None
-    prev = items[p][1]
-    if prev.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING): return ot, ct, False
-    if prev.type == tokenize.OP and prev.string not in {")", "]", "}", "..."}: return ot, ct, False
-    if prev.type == tokenize.NAME and keyword.iskeyword(prev.string) and prev.string not in {"True", "False", "None"}:
-        return ot, ct, prev.end == ot.start
-    return None
-
-def _split_string_issues(ctx: SourceCtx):
-    "Issues for multiline implicitly concatenated string literals, plus owned closer lines and string line ranges."
-    issues, closers, ranges = [], set(), []
-    try: tokens = list(tokenize.generate_tokens(io.StringIO(ctx.source).readline))
-    except tokenize.TokenError: return issues, closers, ranges
-    items = _group_str_items(tokens)
+def _split_string_issues(ctx: SourceCtx) -> tuple[list[Issue], list[tuple[int, int]]]:
+    "Issues for multiline implicitly concatenated string literals (check-only), plus string line ranges."
+    issues, ranges = [], []
+    if not ctx.tokens: return issues, ranges
+    items = _group_str_items(ctx.tokens)
     i, n = 0, len(items)
     while i < n:
-        if items[i][0] not in _STR_KINDS:
+        if items[i][0] != "str":
             i += 1
             continue
         run_start, units, has_comment, last_str, j = i, [items[i]], False, i, i + 1
         while j < n:
             kind = items[j][0]
-            if kind in _STR_KINDS:
+            if kind == "str":
                 units.append(items[j])
                 last_str = j
-            elif kind == tokenize.NL: pass
             elif kind == tokenize.COMMENT: has_comment = True
-            else: break
+            elif kind != tokenize.NL: break
             j += 1
         i = last_str + 1
         if len(units) < 2: continue
         first_tok, last_tok = units[0][1], units[-1][2]
-        if first_tok.start[0] >= last_tok.end[0]: continue
+        lineno, end_line = first_tok.start[0], last_tok.end[0]
+        if lineno >= end_line: continue
         if last_str + 1 < n and items[last_str + 1][0] == tokenize.COMMENT: has_comment = True
-        if has_comment:
-            ranges.append((first_tok.start[0], last_tok.end[0]))
-            continue
-        parens = _grouping_parens(items, run_start, last_str)
-        lineno = parens[0].start[0] if parens else first_tok.start[0]
-        if lineno in ctx.suppressed or first_tok.start[0] in ctx.suppressed: continue
-        if not parens:
-            l = run_start - 1
-            while l >= 0 and items[l][0] == tokenize.NL: l -= 1
-            if l >= 0 and items[l][0] == tokenize.COMMENT and items[l][1].start[0] in ctx.suppressed: continue
-        run_s, run_e = _tok_off(ctx, first_tok.start), _tok_off(ctx, last_tok.end)
-        orig_src = ctx.source[run_s:run_e]
-        repl, is_ml = (None, False) if any(u[0] == "tstr" for u in units) else _format_split_str(orig_src, units)
-        edit = None
-        if repl is not None:
-            if parens:
-                ot, ct, needs_space = parens
-                edit = _tok_off(ctx, ot.start), _tok_off(ctx, ct.end), (" " if needs_space else "") + repl
-            else: edit = run_s, run_e, repl
-        end_line = parens[1].end[0] if parens else last_tok.end[0]
-        if parens and parens[1].start[0] > parens[0].start[0]: closers.add(parens[1].start[0])
         ranges.append((lineno, end_line))
-        hint = "use a triple-quoted multiline string literal" if is_ml else "join into a single-line string literal"
-        _append_issue(issues, _new_issue(ctx, "split-string-literal", lineno, with_hint("split string literal", hint), ctx.lines[lineno - 1:end_line], edit))
-    return issues, closers, ranges
+        if has_comment: continue
+        l = run_start - 1
+        while l >= 0 and items[l][0] == tokenize.NL: l -= 1
+        prev_ln = items[l][1].start[0] if l >= 0 and (items[l][0] == tokenize.COMMENT or (items[l][0] == tokenize.OP and items[l][1].string == "(")) else None
+        if lineno in ctx.suppressed or prev_ln in ctx.suppressed: continue
+        msg = with_hint("split string literal", "join into one string literal, or use a triple-quoted string if multiline")
+        _append_issue(issues, _new_issue(ctx, "split-string-literal", lineno, msg, ctx.lines[lineno - 1:end_line]))
+    return issues, ranges
 
-def _standalone_closer_issues(ctx: SourceCtx, skip_lines: set[int] = ()) -> list[Issue]:
+def _standalone_closer_issues(ctx: SourceCtx) -> list[Issue]:
     "Issues for closing brackets on their own line."
     issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
-        if lineno in skip_lines: continue
         toks = info["tokens"]
         if len(toks) != 1 or not info["stack"]: continue
         tok = toks[0]
         if tok.type != tokenize.OP or tok.string not in ")]}": continue
-        if _has_comment(ctx.lines[lineno - 1]) or ctx.lines[lineno - 1].strip() != tok.string: continue
+        if _span_has_comment(ctx, lineno) or ctx.lines[lineno - 1].strip() != tok.string: continue
         start,end = _line_span(ctx.source_lines, ctx.offsets, lineno - 1, lineno)
         prev = _line_body(ctx.source_lines[lineno - 2]).rstrip()
         if prev.endswith(",") and _closer_drops_comma(ctx, info["stack"][-1], tok.string): prev = prev[:-1]
         joined = f"{prev}{tok.string}{_line_ending(ctx.source_lines[lineno - 1])}"
-        edit = None if _has_comment(ctx.lines[lineno - 2]) else (start, end, joined)
+        edit = None if _span_has_comment(ctx, lineno - 1) else (start, end, joined)
         msg = with_hint("closing bracket on its own line", "move `)`, `]`, or `}` to the end of the previous content line")
         _append_issue(issues, _new_issue(ctx, "closing-bracket", lineno, msg, [ctx.lines[lineno - 1]], edit))
     return issues
@@ -1042,8 +749,8 @@ def _class_field_semicolon_line(ctx: SourceCtx, lineno: int) -> bool:
 def _semicolon_issues(ctx: SourceCtx) -> list[Issue]:
     "Issues for semicolon statement separators."
     issues = []
-    try: tokens = list(tokenize.generate_tokens(io.StringIO(ctx.source).readline))
-    except tokenize.TokenError: return issues
+    tokens = ctx.tokens
+    if not tokens: return issues
     semis = {}
     for tok in tokens:
         if tok.type == tokenize.OP and tok.string == ";": semis.setdefault(tok.start[0], []).append(tok.start[1])
@@ -1055,7 +762,7 @@ def _semicolon_issues(ctx: SourceCtx) -> list[Issue]:
         if _class_field_semicolon_line(ctx, lineno): continue
         if line.lstrip().startswith("class "): continue
         edit = None
-        if not _has_comment(line) and ":" not in line[:min(cols)]:
+        if not _span_has_comment(ctx, lineno) and ":" not in line[:min(cols)]:
             parts = [part.strip() for part in line.split(";")]
             if all(parts):
                 start,end = _line_span(ctx.source_lines, ctx.offsets, lineno)
@@ -1077,7 +784,7 @@ def _suite_issue(ctx: SourceCtx, parent_kind: str, node, suite) -> Issue | None:
     header_lineno = getattr(node, "lineno", stmt.lineno)
     if parent_kind in ("else", "finally"): header_lineno = find_suite_header(ctx.lines, stmt.lineno, header_lineno, parent_kind)
     if stmt.lineno <= header_lineno: return None
-    if any(_has_comment(ctx.lines[i - 1]) for i in range(header_lineno, stmt.lineno + 1)): return None
+    if _span_has_comment(ctx, header_lineno, stmt.lineno): return None
     total_len = suite_len(ctx.lines, header_lineno, stmt.lineno)
     if total_len is None or total_len > COMBINE_WIDTH: return None
     header_line, body_line = ctx.lines[header_lineno - 1], ctx.lines[stmt.lineno - 1]
@@ -1104,11 +811,11 @@ def source_issues(source: str, path: str, check_unused: bool=True) -> list[Issue
     "Collect style issues and optional fixes from source."
     ctx, issues = _source_ctx(source, path)
     if ctx is None: return issues
-    split_issues, split_closers, split_ranges = _split_string_issues(ctx)
+    split_issues, split_ranges = _split_string_issues(ctx)
     issues += split_issues
     if check_unused: issues += _unused_import_issues(ctx)
     issues += _short_import_issues(ctx)
-    issues += _standalone_closer_issues(ctx, skip_lines=split_closers)
+    issues += _standalone_closer_issues(ctx)
     issues += _continuation_indent_issues(ctx)
     issues += _line_length_issues(ctx)
     issues += _semicolon_issues(ctx)
@@ -1171,10 +878,6 @@ def fix_file(path: str, selected: set[str]) -> bool:
     with open(path, "w", encoding="utf-8") as f: f.write(fixed)
     return True
 
-def _cell_source(cell) -> str:
-    source = cell.get("source", [])
-    return source if isinstance(source, str) else "".join(source)
-
 
 def _neutralize_ipython(lines: list[str]) -> list[str]:
     "Mask IPython syntax with equal-length Python placeholders, retaining source positions."
@@ -1196,11 +899,11 @@ def _neutralize_ipython(lines: list[str]) -> list[str]:
             break
         else: return [line[:-1] for line in lines]
 
-def _cell_issues(source, path, check_unused=False):
+def _cell_issues(source, path, check_unused=False, masked=None):
     "Check Python around magics; never propose an edit spanning a command."
     if source.lstrip().startswith("%%"): return []
     original = source.splitlines(True)
-    masked = _neutralize_ipython(source.splitlines())
+    if masked is None: masked = _neutralize_ipython(source.splitlines())
     offsets = _line_offsets(source)
     protected = {i for i, (a, b) in enumerate(zip(original, masked)) if a.rstrip("\r\n") != b}
     parsed = "".join(b + a[len(a.rstrip("\r\n")):] for a, b in zip(original, masked))
@@ -1212,22 +915,38 @@ def _cell_issues(source, path, check_unused=False):
         return False
     return [issue for issue in issues if not touches_command(issue)]
 
-def _notebook_cells(nb, path: str) -> list[dict]:
-    "Notebook code cell metadata."
-    cells = []
-    for cell in nb.get("cells", []):
-        if cell.get("cell_type") != "code": continue
-        source = _cell_source(cell)
+def _notebook_cells(nb, path: str) -> tuple[list[dict], list[dict], bool]:
+    "Single-pass notebook cell metadata for style, import, and narrative checks."
+    code_cells, narr_cells, has_exp = [], [], False
+    for cell in nb.cells:
+        source, typ = cell.source, cell.cell_type
+        if typ == "markdown":
+            if source.strip(): narr_cells.append(dict(typ="md"))
+            continue
+        if typ != "code": continue
+        d = cell.directives
+        has_exp = has_exp or "default_exp" in d
         if not source.strip(): continue
-        if source.lstrip().startswith("%%"): continue  # cell magic: the whole cell is non-Python
+        orig_lines = source.splitlines()
+        n_raw = sum(1 for l in orig_lines if l.strip() and not l.lstrip().startswith("#|"))
         cell_id = cell.get("id", "unknown")
-        d = mk_cell(source, metadata=cell.get("metadata", {})).directives
-        lines = _neutralize_ipython(source.splitlines())
-        source = "\n".join(lines)
-        cells.append(dict(id=cell_id, path=f"{path}:cell[{cell_id}]", source=source, lines=lines, original=_cell_source(cell),
-            export=bool(NB_EXPORT_KEYS & d.keys()), skip=should_skip_file(lines) or "nbdev_export()" in source,
-            mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or d.get("eval", "").lower() == "false"))
-    return cells
+        cell_path = f"{path}:cell[{cell_id}]"
+        is_magic = source.lstrip().startswith("%%")
+        lines = orig_lines if is_magic else _neutralize_ipython(orig_lines)
+        neut = "\n".join(lines)
+        tree, tokens = None, []
+        if not is_magic:
+            try: tree = ast.parse(neut, filename=cell_path)
+            except SyntaxError: pass
+            tokens = _tokenize(neut)
+        n = sum(1 for t in tokens if t.type == tokenize.NEWLINE) if tree else n_raw
+        entry = dict(typ="code", id=cell_id, path=cell_path, source=neut, lines=lines, original=source, orig_lines=orig_lines,
+            tree=tree, tokens=tokens, comments=_line_comments(tokens), n=n, export=bool(NB_EXPORT_KEYS & d.keys()),
+            hide="hide" in d, skip=should_skip_file(orig_lines) or "nbdev_export()" in neut,
+            mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or d.get("eval", "").lower() == "false")
+        if not is_magic: code_cells.append(entry)
+        if n_raw: narr_cells.append(entry)
+    return code_cells, narr_cells, has_exp
 
 def _combine_notebook_cells(cells: list[dict]) -> tuple[str, dict]:
     "Combine notebook cell sources and map line numbers back to cells."
@@ -1248,9 +967,7 @@ def _notebook_node_location(node, line_map: dict) -> tuple[str, int, list]:
 def _first_non_export_import_cell_id(cells: list[dict]) -> str | None:
     "First non-exported cell with top-level import/from statements."
     for cell in cells:
-        try: tree = ast.parse(cell["source"], filename=cell["path"])
-        except SyntaxError: continue
-        if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body): return cell["id"]
+        if cell["tree"] and any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in cell["tree"].body): return cell["id"]
     return None
 
 def _check_notebook_unused_imports(cells: list[dict], path: str, violations: list[tuple]):
@@ -1263,19 +980,21 @@ def _check_notebook_unused_imports(cells: list[dict], path: str, violations: lis
     except SyntaxError: return
     suppressed = suppressed_lines(export_lines) | {n for n,(cell,_) in line_map.items() if cell["skip"]}
     non_export_cells = [cell for cell in cells if not cell["export"]]
-    non_export_used = set()
+    used_in_all = set()
     target_cell_id = _first_non_export_import_cell_id(non_export_cells)
     if non_export_cells:
         non_export_source, _ = _combine_notebook_cells(non_export_cells)
-        try: non_export_tree = ast.parse(non_export_source, filename=path)
-        except SyntaxError: non_export_tree = None
-        if non_export_tree is not None: non_export_used = free_load_names(non_export_source, non_export_tree, path)
+        try: all_tree = ast.parse(f"{export_source}\n{non_export_source}", filename=path)
+        except SyntaxError: all_tree = None
+        if all_tree is not None:
+            used_in_all = {(v.source.lineno, v.name) for s in Checker(all_tree, filename=_base_path(path)).deadScopes
+                if isinstance(s, ModuleScope) for v in s.values() if isinstance(v, Importation) and v.used}
     move_hint = "move imports used only in non-exported cells into a non-exported imports cell"
     if target_cell_id: move_hint = f"move imports used only in non-exported cells to cell {target_cell_id}"
-    for node,unused,kind in unused_import_items(export_source, export_tree, path):
+    for node,unused,kind in unused_import_items(export_tree, path):
         if node.lineno in suppressed: continue
         cell_path, lineno, node_src = _notebook_node_location(node, line_map)
-        moved = [name for name in unused if kind == "module" and name in non_export_used]
+        moved = [name for name in unused if kind == "module" and (node.lineno, name) in used_in_all]
         dead = [name for name in unused if name not in moved]
         if moved:
             msg = with_hint(f"exported-cell import only used in non-exported cells: {', '.join(moved)}", move_hint)
@@ -1287,13 +1006,12 @@ def _check_notebook_unused_imports(cells: list[dict], path: str, violations: lis
 def _check_notebook_mixed_imports(cells: list[dict], violations: list[tuple]):
     "Flag non-exported cells mixing top-level imports with other code (nbdev's mixed imports+computations warning)."
     for cell in cells:
-        if cell["skip"] or cell["mix_exempt"]: continue
-        try: tree = ast.parse(cell["source"], filename=cell["path"])
-        except SyntaxError: continue
-        imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
-        if not imports or not any(isinstance(node, (ast.Expr, ast.Assign)) for node in tree.body): continue
+        if cell["skip"] or cell["mix_exempt"] or not cell["tree"]: continue
+        body = cell["tree"].body
+        imports = [node for node in body if isinstance(node, (ast.Import, ast.ImportFrom))]
+        if not imports or not any(isinstance(node, (ast.Expr, ast.Assign)) for node in body): continue
         lineno = imports[0].lineno
-        if lineno in suppressed_lines(cell["lines"]): continue
+        if lineno in suppressed_lines(cell["lines"], cell["comments"] or None): continue
         msg = with_hint("cell mixes imports and other code", "put imports in their own cell")
         violations.append((cell["path"], lineno, "mixed-imports", msg, [cell["lines"][lineno - 1]]))
 
@@ -1305,48 +1023,21 @@ def _docment_lines(tree) -> set[int]:
         elif isinstance(node, ast.AnnAssign): lines.update(range(node.lineno, node.end_lineno + 1))
     return lines
 
-def _cell_comment_lineno(source: str, tree) -> int | None:
+def _cell_comment_lineno(tokens: list, tree) -> int | None:
     "First line with a comment that is not a directive, pragma, or docment."
-    try: tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, SyntaxError): return None
     docments = _docment_lines(tree) if tree else set()
     for tok in tokens:
         if tok.type != tokenize.COMMENT or tok.string.startswith("#|") or "chkstyle:" in tok.string: continue
         if tok.start[0] not in docments: return tok.start[0]
     return None
 
-def _narrative_cells(nb, path: str) -> tuple[list[dict], bool]:
-    "All notebook cells in document order, with the metadata the narrative rules need."
-    cells, has_exp = [], False
-    for cell in nb.get("cells", []):
-        source, typ = _cell_source(cell), cell.get("cell_type")
-        if typ == "markdown" and source.strip():
-            cells.append(dict(typ="md"))
-            continue
-        if typ != "code": continue
-        d = mk_cell(source, metadata=cell.get("metadata", {})).directives
-        lines = source.splitlines()
-        n = sum(1 for l in lines if l.strip() and not l.lstrip().startswith("#|"))
-        has_exp = has_exp or "default_exp" in d
-        if not n: continue
-        tree = None
-        if not source.lstrip().startswith("%%"):
-            neut = "\n".join(_neutralize_ipython(lines))
-            try: tree = ast.parse(neut)
-            except SyntaxError: pass
-            if tree: n = sum(1 for t in tokenize.generate_tokens(io.StringIO(neut).readline) if t.type == tokenize.NEWLINE)
-        cells.append(dict(typ="code", path=f"{path}:cell[{cell.get('id', 'unknown')}]", source=source, lines=lines, n=n,
-            tree=tree, export=bool(NB_EXPORT_KEYS & d.keys()), hide="hide" in d,
-            skip=should_skip_file(lines) or "nbdev_export()" in source))
-    return cells, has_exp
-
 def _first_code_lineno(cell: dict) -> int:
     "1-based first non-blank, non-directive line of a cell."
-    return next(i for i, l in enumerate(cell["lines"], 1) if l.strip() and not l.lstrip().startswith("#|"))
+    return next(i for i, l in enumerate(cell["orig_lines"], 1) if l.strip() and not l.lstrip().startswith("#|"))
 
 def _narr_issue(cell: dict, lineno: int, rule: str, msg: str, hint: str, violations: list):
-    if lineno in suppressed_lines(cell["lines"]): return
-    violations.append((cell["path"], lineno, rule, with_hint(msg, hint), [cell["lines"][lineno - 1]]))
+    if lineno in suppressed_lines(cell["orig_lines"], cell["comments"] or None): return
+    violations.append((cell["path"], lineno, rule, with_hint(msg, hint), [cell["orig_lines"][lineno - 1]]))
 
 def _statement_score(tree) -> int:
     "Score tiny functions as 1 total; otherwise definitions cost 3 and other statements 1."
@@ -1361,9 +1052,8 @@ def _statement_score(tree) -> int:
         if len(body) == 1 and sum(isinstance(o, ast.stmt) for o in ast.walk(body[0])) == 1: score -= 3
     return score
 
-def _check_notebook_narrative(nb, path: str, violations: list):
+def _check_notebook_narrative(cells: list[dict], has_exp: bool, path: str, violations: list):
     "Narrative rules for nbdev docs notebooks: keep cells small and interleave markdown prose with the code."
-    cells, has_exp = _narrative_cells(nb, path)
     if not (os.path.basename(path) == "index.ipynb" or has_exp): return
     cells = [c for c in cells if c["typ"] == "md" or not (c["skip"] or c["hide"])]
     score = ex_run = 0
@@ -1393,7 +1083,7 @@ def _check_notebook_narrative(nb, path: str, violations: list):
             if c["n"] > MAX_EXAMPLE_CELL_LINES:
                 _narr_issue(c, _first_code_lineno(c), "long-example-cell", f"example cell has {c['n']} code lines",
                     "split it and show the intermediate results", violations)
-            lineno = _cell_comment_lineno(c["source"], c["tree"])
+            lineno = _cell_comment_lineno(c["tokens"], c["tree"])
             if lineno:
                 _narr_issue(c, lineno, "comment-in-example", "comment in example cell",
                     "grow it into a markdown cell, splitting the cell if needed", violations)
@@ -1405,28 +1095,25 @@ def _check_notebook_narrative(nb, path: str, violations: list):
 
 def check_notebook(path: str) -> list[tuple]:
     "Check Jupyter notebook for style violations."
-    with open(path, encoding="utf-8") as f: nb = json.load(f)
-    cells = _notebook_cells(nb, path)
-    violations = [issue.violation() for cell in cells if not cell["skip"] for issue in _cell_issues(cell["original"], cell["path"])]
+    nb = read_nb(path)
+    cells, narr_cells, has_exp = _notebook_cells(nb, path)
+    violations = [issue.violation() for cell in cells if not cell["skip"]
+        for issue in _cell_issues(cell["original"], cell["path"], masked=cell["lines"])]
     _check_notebook_unused_imports(cells, path, violations)
     _check_notebook_mixed_imports(cells, violations)
-    _check_notebook_narrative(nb, path, violations)
+    _check_notebook_narrative(narr_cells, has_exp, path, violations)
     return violations
 
 def fix_notebook(path: str, selected: set[str]) -> bool:
     "Fix notebook code cells in place."
-    with open(path, encoding="utf-8") as f: nb = json.load(f)
-    changed = False
-    for cell in nb.get("cells", []):
-        if cell.get("cell_type") != "code": continue
-        source = _cell_source(cell)
-        fixed, changes = fix_source(source, f"{path}:cell[{cell.get('id', 'unknown')}]", selected - {"unused-import"}, notebook=True)
+    nb, changed = read_nb(path), False
+    for cell in nb.cells:
+        if cell.cell_type != "code": continue
+        fixed, changes = fix_source(cell.source, f"{path}:cell[{cell.get('id', 'unknown')}]", selected - {"unused-import"}, notebook=True)
         if not changes: continue
-        cell["source"] = fixed if isinstance(cell.get("source", []), str) else fixed.splitlines(True)
-        changed = True
+        cell.source, changed = fixed, True
     if not changed: return False
-    with open(path, "w", encoding="utf-8") as f: json.dump(nb, f, ensure_ascii=False, indent=1)
-    with open(path, "a", encoding="utf-8") as f: f.write("\n")
+    write_nb(nb, path)
     return True
 
 def check_path(path: str) -> list[tuple]:
@@ -1437,21 +1124,10 @@ def fix_path(path: str, selected: set[str]) -> bool:
     "Fix a single file."
     return fix_notebook(path, selected) if path.endswith(".ipynb") else fix_file(path, selected)
 
-def _find_cfg_root(path: str) -> str | None:
-    "Find nearest ancestor with pyproject.toml."
-    cur = os.path.abspath(path)
-    if os.path.isfile(cur): cur = os.path.dirname(cur)
-    while True:
-        if os.path.exists(os.path.join(cur, "pyproject.toml")): return cur
-        parent = os.path.dirname(cur)
-        if parent == cur: return None
-        cur = parent
-
 def _cfg_root(paths: list[str]) -> str:
     if len(paths) != 1: return "."
-    return _find_cfg_root(paths[0]) or (paths[0] if os.path.isdir(paths[0]) else ".")
-
-def _cfg_skip_paths(cfg: dict) -> list[str]: return cfg.get("skip_paths") or cfg.get("skip-paths") or []
+    p = find_file_parents("pyproject.toml", paths[0])
+    return str(p) if p else (paths[0] if os.path.isdir(paths[0]) else ".")
 
 def _as_list(value) -> list[str]:
     "Normalize config/CLI list values."
@@ -1513,9 +1189,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
     cfg = load_config(_cfg_root(args.paths))
     if cfg.get("disabled"): return 0
-    skip_pattern = args.skip_path_re or cfg.get("skip-path-re")
-    skip_path_re = re.compile(skip_pattern) if skip_pattern else None
-    skip_paths = args.skip_path if args.skip_path is not None else _cfg_skip_paths(cfg)
+    skip_path_re = args.skip_path_re or cfg.get("skip-path-re")
+    skip_paths = args.skip_path if args.skip_path is not None else cfg.get("skip_paths", [])
     ignored = _rule_set(cfg.get("ignore"), args.ignore)
     if not cfg.get("nb-narrative", cfg.get("nb_narrative", True)): ignored |= NB_NARRATIVE_RULES
     fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg)

@@ -299,7 +299,7 @@ result = call(a, b, c)
 ```
 
 ### `split string literal` (`split-string-literal`)
-Don't split a string across lines with implicit concatenation. Join single-line text into one string literal (string content is exempt from the line-length limit), and use a triple-quoted string when the value spans multiple lines. Commented segments such as annotated regular expressions are left alone.
+Don't split a string across lines with implicit concatenation. Join single-line text into one string literal (string content is exempt from the line-length limit), and use a triple-quoted string when the value spans multiple lines. Commented segments such as annotated regular expressions are left alone. This rule is check-only.
 
 ```python
 # Bad
@@ -396,20 +396,11 @@ There are currently no tests marked `slow`; running `pytest -m slow` selects 0 t
 
 ## Development
 
-Create a PR with a label (for release notes):
+Create or merge a PR and release with `fastship`:
 ```bash
-./tools/pr.sh enhancement "Add new feature"
-./tools/pr.sh bug "Fix something"
+ship-pr
+ship-release
 ```
-
-Release after PRs are merged:
-```bash
-./tools/release.sh        # patch bump (default)
-./tools/release.sh minor  # minor bump
-./tools/release.sh major  # major bump
-```
-
-This tags the current version, pushes to trigger PyPI publish, then bumps for the next dev cycle.
 
 ## Philosophy
 
