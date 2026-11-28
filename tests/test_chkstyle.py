@@ -104,80 +104,22 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
     assert ns["text"] == "\n    SELECT id\n            FROM t"
 
 
-def test_split_string_literal_joins_single_line_and_converts_multiline_strings():
+def test_split_string_literal_reports_uncommented_multiline_strings_without_autofixing():
     src = _source(r'''
-        import re
         WARN = (
-            'Large code write ({n} non-blank lines) in clikernel exec. '
-            'STOP and check before continuing: does this reproduce a dependency or sibling package, '
-            'bridge a missing upstream API, or work around a missing install, tool, permission, or slice boundary?'
-        )
-        RAW = (
-            r'\d+\s+'
-            r'[a-z]+'
-        )
-        RAW_QUOTES = (
-            r"""(?:^%%\s+['"]?([^\s'"]+)|"""
-            r"""foo)"""
-        )
-        RAW_CALL = re.compile(
-            r'\d+\s+',
-            re.M,
+            'Large code write in clikernel exec. '
+            'Check for bloat and duplication.'
         )
         BSLASH = 'alpha ' \
             'beta'
-        FMT = (
-            'hello {x} '
-            'world'
-        ).format(x=1)
-        ONE_TUPLE = (
-            'keep '
-            'tuple',
-        )
-        def build(n, a, b):
-            ml = (
-                "line 1 with \"\"\" and →\n"
-                "line 2\r\n"
-            )
-            bl = (
-                b'byte 1\n'
-                b'byte 2\n'
-            )
-            fsingle = (
+        def build(n):
+            return (
                 f'got {n} items '
-                'for {k} total'
-            )
-            rfsingle = (
-                rf'\b{n}\s+'
-                rf"""['"](\w+)['"]"""
-            )
-            fml = (
-                f"first {a}\n"
-                f"second {b}\n"
-            )
-            def inner():
-                return(
-                    'done '
-                    'here'
-                )
-            return ml, bl, fsingle, rfsingle, fml, inner(), str(
-                'in '
-                'call'
+                'total'
             )
         ''')
-    assert _rules(_check(src)) == {"split-string-literal", "closing-bracket", "inefficient-multiline-expression"}
-    fixed = _fix(src)
-    assert _check(fixed) == []
-    assert "WARN = 'Large code write" in fixed and "'''line 1 with \"\"\" and →\nline 2\\r\n'''" in fixed
-    assert r'''RAW_QUOTES = r"""(?:^%%\s+['"]?([^\s'"]+)|foo)"""''' in fixed
-    assert r"RAW_CALL = re.compile(r'\d+\s+', re.M)" in fixed
-    assert "b'''byte 1\nbyte 2\n'''" in fixed and "f'got {n} items for {{k}} total'" in fixed
-    assert r"""rf'''\b{n}\s+['"](\w+)['"]'''""" in fixed
-    assert 'f"""first {a}\nsecond {b}\n"""' in fixed
-    assert "ONE_TUPLE = ('keep tuple',)" in fixed and "FMT = 'hello {x} world'.format(x=1)" in fixed
-    before, after = _run(src), _run(fixed)
-    for k in ("WARN", "RAW", "RAW_QUOTES", "RAW_CALL", "BSLASH", "FMT", "ONE_TUPLE"): assert before[k] == after[k]
-    assert before["build"](3, "x", "y") == after["build"](3, "x", "y")
+    assert _rules(_check(src)) == {"split-string-literal", "closing-bracket"}
+    assert _fix(src, ["split-string-literal"]) == src
     protected = _source('''
         PAT = (
             r'foo'  # match foo
@@ -191,12 +133,13 @@ def test_split_string_literal_joins_single_line_and_converts_multiline_strings()
             'leave '
             'split'
         )
+        # chkstyle: ignore
+        IGNORED = (
+            'also '
+            'split'
+        )
         ''')
     assert not ({"split-string-literal", "inefficient-multiline-expression"} & _rules(_check(protected)))
-    assert _fix(protected) == protected
-    unjoinable = "X = (\n    r\"\"\"has ''' and \"\"\"\n    r'''has \"\"\"'''\n)\n"
-    assert "split-string-literal" in _rules(_check(unjoinable))
-    assert _fix(unjoinable, ["split-string-literal"]) == unjoinable
 
 
 def test_width_decisions_distinguish_code_from_literal_and_comment_tokens():
@@ -248,21 +191,28 @@ def test_pragmas_and_generated_headers_protect_sources_from_checking_and_fixing(
         assert path.read_text() == content
 
 
-def test_import_analysis_resolves_closures_annotations_exports_and_comprehension_shadowing():
+def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes():
     src = _source('''
-        import os, sys, math, pathlib
+        from typing import TYPE_CHECKING
+        import os, sys, math, pathlib, json, re
         from collections import Counter
+        if TYPE_CHECKING:
+            import typing
         __all__ = ["Counter"]
         def outer():
             def inner(): return os.getcwd()
             return inner()
         f = lambda: sys.version_info
         xs = [math for math in range(3)]
-        def typed(value: pathlib.Path) -> pathlib.Path: return value
+        def typed(value: pathlib.Path, extra: "typing.Any") -> pathlib.Path:
+            if (hit := json.loads("1")):
+                match hit:
+                    case 1: return value
+            return value
         ''')
-    assert [v[3].split(" (hint:")[0] for v in _check(src) if v[2] == "unused-import"] == ["unused import: math"]
+    assert [v[3].split(" (hint:")[0] for v in _check(src) if v[2] == "unused-import"] == ["unused import: math, re"]
     fixed = _fix(src, ["unused-import"])
-    assert "import os, sys, pathlib\n" in fixed and "unused-import" not in _rules(_check(fixed))
+    assert "import os, sys, pathlib, json\n" in fixed and "unused-import" not in _rules(_check(fixed))
     assert _run(src)["xs"] == _run(fixed)["xs"] == [0, 1, 2]
     assert chkstyle.check_source("from .mod import foo\n", "pkg/__init__.py") == []
 
@@ -378,7 +328,7 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     assert chkstyle.main(["chkstyle", "--fix", "proj/pkg"]) == 0
     assert chkstyle.main(["chkstyle", "--fix", "proj"]) == 0
     assert files["pkg/a.py"].read_text() == src.replace('{"a": 1, "b": 2, "c": 3}', "dict(a=1, b=2, c=3)")
-    assert "data = dict(" in json.loads(nb_path.read_text())["cells"][0]["source"]
+    assert "data = dict(" in "".join(json.loads(nb_path.read_text())["cells"][0]["source"])
     for name in ("_proc/t.py", "gen/t.py", "ignored/t.py", "pkg/_modidx.py"): assert files[name].read_text() == src
     capsys.readouterr()
     assert chkstyle.main(["chkstyle", "--fix", "--fix-rule", "lhs-assignment-annotation", "--skip-path", "_proc",
