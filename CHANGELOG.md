@@ -2,6 +2,22 @@
 
 <!-- do not remove -->
 
+## 0.0.21
+
+### New Features
+
+- Add hard-wrapped-docstring (with auto-fix) and long-loop rules ([#36](https://github.com/AnswerDotAI/fastaistyle/issues/36))
+- Replace custom unused-import analysis with pyflakes and simplify chkstyle ([#35](https://github.com/AnswerDotAI/fastaistyle/pull/35)), thanks to [@jph00](https://github.com/jph00)
+- Use rgapi.fd for file traversal to respect gitignore and ignore files ([#33](https://github.com/AnswerDotAI/fastaistyle/issues/33))
+- Add split-string-literal rule and autofix to join implicitly concatenated multiline strings ([#32](https://github.com/AnswerDotAI/fastaistyle/issues/32))
+- Use IPython input transformers to mask notebook magics so Python around them is checked and fixed correctly ([#31](https://github.com/AnswerDotAI/fastaistyle/issues/31))
+- Replace undocumented-export and exported-run with long-implementation-run, scoring exported statements between lessons ([#30](https://github.com/AnswerDotAI/fastaistyle/issues/30))
+
+### Bugs Squashed
+
+- Preserve raw strings and quotes when joining multiline expressions and split string literals ([#34](https://github.com/AnswerDotAI/fastaistyle/issues/34))
+
+
 ## 0.0.20
 
 ### Bugs Squashed
