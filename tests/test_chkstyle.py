@@ -219,7 +219,7 @@ def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes
 def test_source_segment_matches_the_stdlib_for_multiline_and_utf8_nodes():
     src = 'x = {"a": 1,\n     "é": [2, 3]}\ny = "ü"; z = f(1,\n  2)\n'
     for node in ast.walk(ast.parse(src)):
-        if hasattr(node, "lineno"): assert chkstyle.get_source_segment(src, node) == ast.get_source_segment(src, node)
+        if hasattr(node, "lineno"): assert chkstyle.core._get_source_segment(src, node) == ast.get_source_segment(src, node)
 
 
 def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_locations():
