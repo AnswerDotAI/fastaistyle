@@ -187,6 +187,22 @@ def foo():
     return x
 ```
 
+### `hard-wrapped prose in docstring` (`hard-wrapped-docstring`)
+Keep each prose paragraph in a module, class, or function docstring on a single line (editors soft-wrap), separated by blank lines. Semantic line breaks—fenced code blocks, lists, pipe tables, headings, doctests, and indented blocks—are left alone.
+
+```python
+# Bad
+def foo():
+    """Return the value
+    computed from x."""
+    return x
+
+# Good
+def foo():
+    "Return the value computed from x."
+    return x
+```
+
 ### `multi-line from-import` (`multi-line-from-import`)
 If it fits on one line, keep it on one line. When it can't fit on one line but still uses more lines than needed, it's reported as `inefficient-multiline-from-import`.
 
@@ -334,6 +350,19 @@ def process(items: list[dict[str, list[int]]]): ...
 # Good
 Payload = dict[str, list[int]]
 def process(items: list[Payload]): ...
+```
+
+### `for/while loop body has N lines (limit 20)` (`long-loop`)
+A loop body longer than 20 non-blank, non-comment code lines usually mixes iteration with per-item logic. Factor the per-item work into a helper function.
+
+```python
+# Bad: 25-line loop body doing parsing, formatting, and layout inline
+for item in items:
+    ...
+
+# Good: extract the per-item step
+for item in items:
+    out.append(format_item(item))
 ```
 
 ### Notebook narrative rules

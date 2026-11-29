@@ -1,17 +1,17 @@
-import ast, functools, io, keyword, math, os, re, sys, tokenize, warnings
+import ast, functools, inspect, io, keyword, math, os, re, sys, tokenize, warnings
 from dataclasses import dataclass
 from pathlib import Path
 from fastcore.nbio import read_nb, write_nb
 from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
 from fastcore.xdg import xdg_config_home
-from fastcore.xtras import find_file_parents
+from fastcore.xtras import find_file_parents, md_blocks, md_unwrap
 from rgapi import fd
 
 __all__ = [
     "SKIP_DIRS", "WRAP_WIDTH", "MAX_LINE_LEN", "COMBINE_WIDTH", "UNUSED_IMPORT_HINT",
     "NB_EXPORT_KEYS", "NB_MIX_EXEMPT_KEYS", "ALL_RULES", "STRING_PART_TYPES", "NB_NARRATIVE_RULES",
     "MAX_CELL_DEFS", "MAX_EXPORT_CELL_LINES", "MAX_EXAMPLE_CELL_LINES", "MAX_IMPLEMENTATION_SCORE",
-    "MAX_EXAMPLE_RUN", "SUPPORTED_FIX_RULES", "COMPOUND_NODES", "Issue", "SourceCtx",
+    "MAX_EXAMPLE_RUN", "MAX_LOOP_LINES", "SUPPORTED_FIX_RULES", "COMPOUND_NODES", "Issue", "SourceCtx",
     "user_config", "load_config", "iter_py_files", "dict_keyword_keys", "is_docstring_stmt",
     "get_source_segment", "segment_lines", "node_lines", "first_line_indent", "combined_len",
     "line_indent", "is_inefficient_multiline", "suite_len", "find_suite_header", "with_hint",
@@ -35,8 +35,8 @@ STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_E
 _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | {t for t in (_FSTART, _TSTART) if t} | STRING_PART_TYPES
 NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
-MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
-SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
+MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN, MAX_LOOP_LINES = 24, 3, 20
+SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
 COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
     ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -478,6 +478,53 @@ def _single_docstring_issue(ctx: SourceCtx, stmt) -> Issue | None:
     msg = with_hint("single-line docstring uses triple quotes", "use single quotes or double quotes for one-line docstrings")
     return _new_issue(ctx, "single-line-docstring", stmt.lineno, msg, node_lines(ctx.source, ctx.lines, stmt), edit)
 
+_TRIPLE_STR_RE = re.compile(r'^([rRuUbB]*)("""|\'\'\')([\s\S]*)\2$')
+
+def _unwrap_docstring_src(seg: str, unwrapped: str) -> str | None:
+    "Safely unwrap prose lines inside a triple-quoted docstring literal, returning replacement source or `None`."
+    m = _TRIPLE_STR_RE.match(seg)
+    if not m or "\\\n" in seg: return None
+    pre, quote, body = m.groups()
+    raw = body.split("\n")
+    has_close_line = len(raw) > 1 and not raw[-1].strip()
+    close_indent = raw[-1] if has_close_line else ""
+    inner = raw[:-1] if has_close_line else raw
+    indents = [l[:len(l) - len(l.lstrip(" \t"))] for l in inner[1:] if l.strip()]
+    indent = min(indents, key=len) if indents else ""
+    dedented = [inner[0]] + [l[len(indent):] if l.startswith(indent) else l for l in inner[1:]]
+    new_lines = md_unwrap("\n".join(dedented)).split("\n")
+    reindented = [new_lines[0]] + [f"{indent}{l}" if l else "" for l in new_lines[1:]]
+    if has_close_line: reindented.append(close_indent)
+    cand = f"{pre}{quote}{'\n'.join(reindented)}{quote}"
+    try: val = ast.literal_eval(cand)
+    except Exception: return None
+    return cand if isinstance(val, str) and inspect.cleandoc(val) == unwrapped else None
+
+def _wrapped_docstring_issue(ctx: SourceCtx, stmt) -> Issue | None:
+    "Issue (with safe edit) for hard-wrapped prose paragraphs in a docstring."
+    doc = stmt.value.value
+    if "\n" not in doc: return None
+    clean = inspect.cleandoc(doc)
+    if not any(b.kind == "para" and len(b.lines) > 1 for b in md_blocks(clean)): return None
+    seg = get_source_segment(ctx.source, stmt) or ""
+    repl = None if _node_has_comment(ctx, stmt) else _unwrap_docstring_src(seg, md_unwrap(clean))
+    edit = None if repl is None else _node_edit(ctx, stmt, repl)
+    msg = with_hint("hard-wrapped prose in docstring", "keep each prose paragraph on one line; use blank lines between paragraphs")
+    return _new_issue(ctx, "hard-wrapped-docstring", stmt.lineno, msg, node_lines(ctx.source, ctx.lines, stmt), edit)
+
+def _docstring_issues(ctx: SourceCtx, stmt) -> list[Issue]:
+    return [i for i in (_single_docstring_issue(ctx, stmt), _wrapped_docstring_issue(ctx, stmt)) if i is not None]
+
+def _long_loop_issue(ctx: SourceCtx, node) -> Issue | None:
+    "Issue for a loop body exceeding `MAX_LOOP_LINES` non-blank, non-comment code lines."
+    if not node.body: return None
+    start, end = node.body[0].lineno, getattr(node.body[-1], "end_lineno", node.body[-1].lineno)
+    n = sum(1 for l in ctx.lines[start - 1:end] if l.strip() and not l.lstrip().startswith("#"))
+    if n <= MAX_LOOP_LINES: return None
+    kind = "while" if isinstance(node, ast.While) else "for"
+    msg = with_hint(f"{kind} loop body has {n} lines (limit {MAX_LOOP_LINES})", "factor per-item logic into a helper function")
+    return _new_issue(ctx, "long-loop", node.lineno, msg, [ctx.lines[node.lineno - 1]])
+
 def _dict_issue(ctx: SourceCtx, node) -> Issue | None:
     "Issue for dict literal that can be written as dict kwargs."
     if len(node.keys) < 3 or not dict_keyword_keys(node): return None
@@ -820,7 +867,7 @@ def source_issues(source: str, path: str, check_unused: bool=True, skip_generate
     issues += _continuation_indent_issues(ctx)
     issues += _line_length_issues(ctx)
     issues += _semicolon_issues(ctx)
-    if ctx.tree.body and is_docstring_stmt(ctx.tree.body[0]): _append_issue(issues, _single_docstring_issue(ctx, ctx.tree.body[0]))
+    if ctx.tree.body and is_docstring_stmt(ctx.tree.body[0]): issues += _docstring_issues(ctx, ctx.tree.body[0])
     for node in ast.walk(ctx.tree):
         if isinstance(node, ast.Dict): _append_issue(issues, _dict_issue(ctx, node))
         if isinstance(node, ast.AnnAssign):
@@ -829,7 +876,7 @@ def source_issues(source: str, path: str, check_unused: bool=True, skip_generate
             issues += _annotation_issues(ctx, node.annotation)
         if isinstance(node, ast.ImportFrom): _append_issue(issues, _from_import_issue(ctx, node))
         has_doc = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body
-        if has_doc and is_docstring_stmt(node.body[0]): _append_issue(issues, _single_docstring_issue(ctx, node.body[0]))
+        if has_doc and is_docstring_stmt(node.body[0]): issues += _docstring_issues(ctx, node.body[0])
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _append_issue(issues, _multiline_sig_issue(ctx, node))
             if node.returns: issues += _annotation_issues(ctx, node.returns)
@@ -839,6 +886,7 @@ def source_issues(source: str, path: str, check_unused: bool=True, skip_generate
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.Return)): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
         if isinstance(node, ast.Expr) and not is_docstring_stmt(node): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
         for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite))
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)): _append_issue(issues, _long_loop_issue(ctx, node))
     return issues
 
 def _fix_source_once(source: str, path: str, selected: set[str], notebook=False) -> str:

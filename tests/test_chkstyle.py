@@ -295,7 +295,7 @@ def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_
         "y = 1\n" * 11, "y # explain\n", "y\n", "y + 1\n"]
     assert _rules(_check_nb(cells)) == {
         "too-many-defs", "long-exported-cell", "long-implementation-run", "long-example-cell", "comment-in-example", "example-run"}
-    logical = [*intro, '#| export\ndef f():\n    """' + "Documentation.\n" * 60 + '"""\n    return 1\n',
+    logical = [*intro, '#| export\ndef f():\n    """' + "- Documentation.\n" * 60 + '"""\n    return 1\n',
         dict(cell_type="markdown", source="A literal is one unit"), 'ask("""' + "line\n" * 15 + '""")\n']
     assert _check_nb(logical) == []
     assert _check_nb(["y # explain\n"]) == []
@@ -333,3 +333,44 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     out = capsys.readouterr().out
     assert "gen/t.py" in out and "pkg/_modidx.py" in out and "_proc/t.py" not in out and "ignored/t.py" not in out and "link.py" not in out
     assert "lhs-assignment-annotation" not in _rules(chkstyle.check_notebook(str(nb_path)))
+
+
+def test_hard_wrapped_docstrings_and_long_loops():
+    src = _source(r'''
+        """Module line one
+        line two.
+
+        a|b
+        -|-
+        1|2
+        """
+        def ok():
+            """Summary.
+
+            ```py
+            not
+            joined
+            ```
+            """
+            return 1
+        def wrapped():
+            r"""Return \n path
+            from x."""
+            return 2
+        def with_comment():
+            """Line one
+            line two."""  # keep
+            return 3
+        ''')
+    assert [v[1] for v in _check(src) if v[2] == "hard-wrapped-docstring"] == [1, 18, 22]
+    fixed = _fix(src)
+    assert '"""Module line one line two.\n\na|b\n-|-\n1|2\n"""' in fixed
+    assert _run(fixed)["wrapped"].__doc__ == r"Return \n path from x." and "\"\"\"Return" not in fixed
+    assert 'Line one\n    line two."""  # keep' in fixed
+    assert _rules(_check_nb(["def f():\n    '''One\n    two.'''\n    return 1\n"])) == {"hard-wrapped-docstring"}
+    body20 = "\n".join([f"    x += {i}" for i in range(20)] + ["", "    # note"])
+    assert "long-loop" not in _rules(_check(f"x = 0\nfor i in range(2):\n{body20}\n"))
+    body21 = "\n".join(f"    x += {i}" for i in range(21))
+    long_src = f"x = 0\nfor i in range(2):\n{body21}\nwhile x < 0:  # chkstyle: ignore\n{body21}\n"
+    assert [v[1] for v in _check(long_src) if v[2] == "long-loop"] == [2]
+    assert _fix(long_src, ("long-loop",)) == long_src
