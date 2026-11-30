@@ -972,7 +972,7 @@ def fix_file(
 
 def _neutralize_ipython(lines: list[str]) -> list[str]:
     "Mask IPython syntax with equal-length Python placeholders, retaining source positions."
-    from IPython.core.inputtransformer2 import TransformerManager, TokenTransformBase, make_tokens_by_line
+    from execnb.minipy.inputtransformer2 import TransformerManager, TokenTransformBase, make_tokens_by_line
     lines = [line + "\n" for line in lines]
     manager = TransformerManager()
     while True:
