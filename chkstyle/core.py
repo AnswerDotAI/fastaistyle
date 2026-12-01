@@ -514,7 +514,7 @@ def _unwrap_docstring_src(seg: str, unwrapped: str) -> str | None:
     new_lines = md_unwrap("\n".join(dedented)).split("\n")
     reindented = [new_lines[0]] + [f"{indent}{l}" if l else "" for l in new_lines[1:]]
     if has_close_line: reindented.append(close_indent)
-    cand = f"{pre}{quote}{'\n'.join(reindented)}{quote}"
+    cand = pre + quote + "\n".join(reindented) + quote
     try: val = ast.literal_eval(cand)
     except Exception: return None
     return cand if isinstance(val, str) and inspect.cleandoc(val) == unwrapped else None

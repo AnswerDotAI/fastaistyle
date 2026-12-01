@@ -33,7 +33,7 @@ Homepage = "https://github.com/AnswerDotAI/fastaistyle"
 
 Documentation = "https://AnswerDotAI.github.io/fastaistyle/"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 chkstyle = "chkstyle._modidx:d"
 [tool.setuptools.dynamic]
 version = { attr = "chkstyle.__version__" }
