@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.23
+
+### New Features
+
+- Add nested-builder-call rule and auto-fixer for PascalCase builders ([#39](https://github.com/AnswerDotAI/fastaistyle/pull/39)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.22
 
 ### New Features
