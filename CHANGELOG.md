@@ -2,6 +2,17 @@
 
 <!-- do not remove -->
 
+## 0.0.22
+
+### New Features
+
+- Skip ship_export() cells in notebook style checks ([#38](https://github.com/AnswerDotAI/fastaistyle/pull/38)), thanks to [@jph00](https://github.com/jph00)
+
+### Bug Fixes
+
+- Fix Python <3.12 f-string quoting in docstring unwrapper and migrate docs to fastship ([#37](https://github.com/AnswerDotAI/fastaistyle/pull/37)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.21
 
 ### New Features
