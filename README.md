@@ -314,6 +314,21 @@ result = call(
 result = call(a, b, c)
 ```
 
+### `nested builder call >100 chars on one line` (`nested-builder-call`)
+Break long single-line `PascalCase` calls (including chained attribute-first calls such as `Form(hx_post=save)(...)`) that take a positional `PascalCase` call argument onto multiple lines: keep calls within 100 characters on one line, indent each positional child 4 spaces, group trailing keyword attributes on the final line (wrapping only if they exceed 100 characters), and attach closing parentheses directly to the last line. Formatted multiline builder calls are exempt from `inefficient-multiline-expression`.
+
+```python
+# Bad
+page = Card(Stack(H2('Profile'), Field('Name', Input(name='name', id='profile-name')), Cluster(Btn('Save'), Btn('Cancel', variant='secondary'))))
+
+# Good
+page = Card(
+    Stack(
+        H2('Profile'),
+        Field('Name', Input(name='name', id='profile-name')),
+        Cluster(Btn('Save'), Btn('Cancel', variant='secondary'))))
+```
+
 ### `split string literal` (`split-string-literal`)
 Don't split a string across lines with implicit concatenation. Join single-line text into one string literal (string content is exempt from the line-length limit), and use a triple-quoted string when the value spans multiple lines. Commented segments such as annotated regular expressions are left alone. This rule is check-only.
 

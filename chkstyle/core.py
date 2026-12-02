@@ -30,6 +30,7 @@ SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache
 WRAP_WIDTH = 120
 MAX_LINE_LEN = 160
 COMBINE_WIDTH = 140  # max length for lines created by joining/condensing
+BUILDER_WIDTH = 100
 UNUSED_IMPORT_HINT = "remove unused imports; re-exports belong in `__all__` or package `__init__.py`"
 NB_EXPORT_KEYS = {"export", "exports", "exporti"}
 NB_MIX_EXEMPT_KEYS = {"export", "exports", "exporti", "exec_doc"}
@@ -40,7 +41,7 @@ _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | {t for t in (_FSTART, _
 NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN, MAX_LOOP_LINES = 24, 3, 20
-SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
+SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
 COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
     ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -614,7 +615,7 @@ def _join_expr_lines(seg_lines: list[str], node) -> str | None:
 def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges=()) -> Issue | None:
     "Issue for inefficient multiline expression."
     if not node or getattr(node, "end_lineno", node.lineno) <= node.lineno: return None
-    if _contains_multiline_str(node): return None
+    if _contains_multiline_str(node) or _has_multiline_builder(ctx, node): return None
     if any(s <= node.lineno and node.end_lineno <= e for s, e in split_ranges): return None
     seg_lines = _segment_lines(ctx.source, node)
     if not seg_lines or len(seg_lines) <= 1: return None
@@ -629,6 +630,104 @@ def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges=()) -> Issue | Non
         if repl: edit = _node_edit(ctx, node, repl)
     msg = _with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return _new_issue(ctx, "inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
+
+def _is_pascal_call(node) -> bool:
+    if not isinstance(node, ast.Call): return False
+    fn = node.func
+    while isinstance(fn, ast.Call): fn = fn.func
+    nm = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else ""
+    return bool(nm) and nm[0].isupper() and "_" not in nm
+
+def _is_builder_call(node) -> bool:
+    return _is_pascal_call(node) and any(_is_pascal_call(a) for a in node.args)
+
+def _trailing_closers(line: str, col: int) -> int:
+    n = 0
+    while col + n < len(line) and line[col + n] in ")]},": n += 1
+    return n
+
+def _pack_kw_lines(kws: list[str], indent: int, trail: int) -> list[str]:
+    lines, cur = [], ""
+    for i, kw in enumerate(kws):
+        extra = trail + 1 if i == len(kws) - 1 else 1
+        cand = f"{cur}, {kw}" if cur else kw
+        if cur and indent + len(cand) + extra > BUILDER_WIDTH:
+            lines.append(cur)
+            cur = kw
+        else: cur = cand
+    if cur: lines.append(cur)
+    return lines
+
+def _format_builder_call(ctx: _SourceCtx, node, line_indent: int, col: int, trail: int) -> str | None:
+    "Format a nested PascalCase builder call across lines with Lisp-style closing parens."
+    seg = _get_source_segment(ctx.source, node)
+    if not seg: return None
+    if not _is_builder_call(node): return seg
+    if "\n" not in seg and col + len(seg) + trail <= BUILDER_WIDTH: return seg
+    if node.args and node.keywords and max((a.lineno, a.col_offset) for a in node.args) > min((k.lineno, k.col_offset) for k in node.keywords):
+        return None
+    func_src = _get_source_segment(ctx.source, node.func)
+    if not func_src: return None
+    child_indent = line_indent + 4
+    pad = " " * child_indent
+    if len(node.args) == 1 and not node.keywords:
+        inner = _format_builder_call(ctx, node.args[0], child_indent, child_indent, trail + 1)
+        if not inner or "\n" not in inner: return seg
+        return f"{func_src}(\n{pad}{inner})"
+    pos = []
+    for i, arg in enumerate(node.args):
+        arg_trail = trail + 1 if i == len(node.args) - 1 and not node.keywords else 1
+        item = _format_builder_call(ctx, arg, child_indent, child_indent, arg_trail)
+        if item is None: return None
+        pos.append(item)
+    kws = [_get_source_segment(ctx.source, kw) for kw in node.keywords]
+    if any(not s for s in kws): return None
+    kw_lines = _pack_kw_lines(kws, child_indent, trail) if kws else []
+    out = [f"{func_src}("]
+    for i, item in enumerate(pos): out.append(f"{pad}{item}{',' if i < len(pos) - 1 or kw_lines else ')'}")
+    for i, kl in enumerate(kw_lines): out.append(f"{pad}{kl}{',' if i < len(kw_lines) - 1 else ')'}")
+    return "\n".join(out)
+
+def _is_needed_multiline_builder(ctx: _SourceCtx, node) -> bool:
+    if not _is_builder_call(node) or getattr(node, "end_lineno", node.lineno) <= node.lineno: return False
+    if _contains_multiline_str(node): return True
+    if len(node.args) == 1 and not node.keywords: return _is_needed_multiline_builder(ctx, node.args[0])
+    seg_lines = _segment_lines(ctx.source, node)
+    if len(seg_lines) <= 1: return False
+    joined = _join_expr_lines(seg_lines, node)
+    col = _col_chars(ctx.lines[node.lineno - 1], node.col_offset)
+    end_line = ctx.lines[node.end_lineno - 1]
+    trail = _trailing_closers(end_line, _col_chars(end_line, node.end_col_offset))
+    single_len = len(joined) if joined is not None else _combined_len(seg_lines, 0)
+    return col + single_len + trail > BUILDER_WIDTH
+
+def _has_multiline_builder(ctx: _SourceCtx, node) -> bool:
+    return any(_is_needed_multiline_builder(ctx, n) for n in ast.walk(node))
+
+def _builder_call_issues(ctx: _SourceCtx) -> list[Issue]:
+    "Issues (with safe edits) for long single-line nested PascalCase builder calls."
+    issues = []
+    hint = "break nested PascalCase builders across lines with one positional child per line and combined closing `)`"
+    def walk(node):
+        if isinstance(node, ast.Call) and _is_builder_call(node):
+            open_ln, end_ln = getattr(node.func, "end_lineno", node.lineno), getattr(node, "end_lineno", node.lineno)
+            if open_ln == end_ln:
+                line = ctx.lines[open_ln - 1]
+                ind, end_col = _line_indent(line), _col_chars(line, node.end_col_offset)
+                trail = _trailing_closers(line, end_col)
+                seg = _get_source_segment(ctx.source, node) or ""
+                col = _col_chars(line, node.col_offset) if open_ln == node.lineno else ind
+                ok_prefix = open_ln > node.lineno or ind + len(seg) + trail > BUILDER_WIDTH or not any(c in line[ind:col] for c in ",:")
+                if end_col + trail > BUILDER_WIDTH and ok_prefix:
+                    repl = _format_builder_call(ctx, node, ind, col, trail)
+                    if repl and repl != seg:
+                        edit = None if _node_has_comment(ctx, node) or not _same_expr(repl, ast.dump(node)) else _node_edit(ctx, node, repl)
+                        _append_issue(issues, _new_issue(ctx, "nested-builder-call", open_ln,
+                            _with_hint(f"nested builder call >{BUILDER_WIDTH} chars on one line", hint), [line], edit))
+                        return
+        for child in ast.iter_child_nodes(node): walk(child)
+    walk(ctx.tree)
+    return issues
 
 def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[Issue]:
     "Issues for an annotation node."
@@ -840,13 +939,13 @@ def _semicolon_issues(ctx: _SourceCtx) -> list[Issue]:
         _append_issue(issues, _new_issue(ctx, "semicolon", lineno, msg, [line], edit))
     return issues
 
-def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite) -> Issue | None:
+def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite, skip_lines=()) -> Issue | None:
     "Issue (with edit when safe) for a single-statement suite."
     if not suite or len(suite) != 1: return None
     stmt = suite[0]
     if _is_docstring_stmt(stmt) or isinstance(stmt, COMPOUND_NODES): return None
     if parent_kind == "else" and isinstance(node, ast.If) and isinstance(stmt, ast.If): return None
-    if getattr(stmt, "end_lineno", stmt.lineno) > stmt.lineno: return None
+    if getattr(stmt, "end_lineno", stmt.lineno) > stmt.lineno or stmt.lineno in skip_lines: return None
     header_lineno = getattr(node, "lineno", stmt.lineno)
     if parent_kind in ("else", "finally"): header_lineno = _find_suite_header(ctx.lines, stmt.lineno, header_lineno, parent_kind)
     if stmt.lineno <= header_lineno: return None
@@ -897,6 +996,9 @@ def source_issues(
     issues += _continuation_indent_issues(ctx)
     issues += _line_length_issues(ctx)
     issues += _semicolon_issues(ctx)
+    builder_issues = _builder_call_issues(ctx)
+    issues += builder_issues
+    builder_lines = {i.lineno for i in builder_issues}
     if ctx.tree.body and _is_docstring_stmt(ctx.tree.body[0]): issues += _docstring_issues(ctx, ctx.tree.body[0])
     for node in ast.walk(ctx.tree):
         if isinstance(node, ast.Dict): _append_issue(issues, _dict_issue(ctx, node))
@@ -915,7 +1017,7 @@ def source_issues(
         if isinstance(node, ast.ClassDef): _append_issue(issues, _multiline_sig_issue(ctx, node))
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.Return)): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
         if isinstance(node, ast.Expr) and not _is_docstring_stmt(node): _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
-        for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite))
+        for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite, builder_lines))
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)): _append_issue(issues, _long_loop_issue(ctx, node))
     return issues
 
