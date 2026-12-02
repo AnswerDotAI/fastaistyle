@@ -374,3 +374,55 @@ def test_hard_wrapped_docstrings_and_long_loops():
     long_src = f"x = 0\nfor i in range(2):\n{body21}\nwhile x < 0:  # chkstyle: ignore\n{body21}\n"
     assert [v[1] for v in _check(long_src) if v[2] == "long-loop"] == [2]
     assert _fix(long_src, ("long-loop",)) == long_src
+
+
+def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
+    src = _source('''
+        page = Card(Stack(H2('Profile'), Field('Name', Input(name='name', id='profile-name')), Cluster(Btn('Save'), Btn('Cancel', variant='secondary'))))
+        form = Form(Field('Email', Input(type='email', name='email')), Btn('Sign in', type='submit'), hx_post=signin, stack=True)
+        chained = Form(hx_post=signin, stack=True)(Field('Email', Input(type='email', name='email')), Btn('Sign in', type='submit'))
+        multi_fn = Form(
+            hx_post=signin,
+            cls='very-long-class-name', id='signin-form')(Field('Email', Input(type='email', name='email')), Btn('Sign in', type='submit'))
+        wide = Div(Btn('Save'), Btn('Cancel'), cls='very-long-class-name-1', id='very-long-id-name-2', data_x='very-long-attr-name-3', hx_post='/save')
+        short = Card(
+            H2('Hi'),
+            P('Yo'))
+        keep_low = api_call(render_a(1), render_b(2), extra_arg='long-enough-to-exceed-one-hundred-characters-on-one-line')
+        keep_chain_low = make_el(cls='card')(H2('Profile'), Field('Name', Input(name='name', id='profile-name')), Btn('Save'))
+        keep_kw = Btn('Save changes to profile', icon=Lucide('check'), variant='secondary', cls='wide-action-button')
+        keep_wrap = P(I('Loading is delayed by one full second to demonstrate an aria-busy spinner in the preview.'))
+        keep_arg = test_eq(to_xml(Morph('#status', P('ok'))), to_xml(HxPartial(P('ok'), hx_target='#status', hx_swap='innerMorph')))
+        commented = Card(H2('Title'), P('Some longer text inside a commented card builder line'), Btn('Save'))  # keep
+        ''')
+    assert [v[1] for v in _check(src) if v[2] == "nested-builder-call"] == [1, 2, 3, 6, 7, 16]
+    fixed = _fix(src)
+    assert _source('''
+        page = Card(
+            Stack(
+                H2('Profile'),
+                Field('Name', Input(name='name', id='profile-name')),
+                Cluster(Btn('Save'), Btn('Cancel', variant='secondary'))))
+        form = Form(
+            Field('Email', Input(type='email', name='email')),
+            Btn('Sign in', type='submit'),
+            hx_post=signin, stack=True)
+        chained = Form(hx_post=signin, stack=True)(
+            Field('Email', Input(type='email', name='email')),
+            Btn('Sign in', type='submit'))
+        multi_fn = Form(
+            hx_post=signin,
+            cls='very-long-class-name', id='signin-form')(
+                Field('Email', Input(type='email', name='email')),
+                Btn('Sign in', type='submit'))
+        wide = Div(
+            Btn('Save'),
+            Btn('Cancel'),
+            cls='very-long-class-name-1', id='very-long-id-name-2', data_x='very-long-attr-name-3',
+            hx_post='/save')
+        short = Card(H2('Hi'), P('Yo'))
+        ''') in fixed
+    assert "commented = Card(H2('Title'), P('Some longer text inside a commented card builder line'), Btn('Save'))  # keep\n" in fixed
+    assert [v[2] for v in _check(fixed)] == ["nested-builder-call"]
+    assert "single-statement-body" not in _rules(_check(
+        "def view(signin):\n    return Form(Field('Email', Input(type='email', name='email')), Btn('Sign in', type='submit'), hx_post=signin, stack=True)\n"))
