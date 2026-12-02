@@ -1033,7 +1033,7 @@ def _notebook_cells(nb, path: str) -> tuple[list[dict], list[dict], bool]:
         n = sum(1 for t in tokens if t.type == tokenize.NEWLINE) if tree else n_raw
         entry = dict(typ="code", id=cell_id, path=cell_path, source=neut, lines=lines, original=source, orig_lines=orig_lines,
             tree=tree, tokens=tokens, comments=_line_comments(tokens), n=n, export=bool(NB_EXPORT_KEYS & d.keys()),
-            hide="hide" in d, skip=_should_skip_file(orig_lines) or "nbdev_export()" in neut,
+            hide="hide" in d, skip=_should_skip_file(orig_lines) or "nbdev_export()" in neut or "ship_export()" in neut,
             mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or d.get("eval", "").lower() == "false")
         if not is_magic: code_cells.append(entry)
         if n_raw: narr_cells.append(entry)
@@ -1281,7 +1281,7 @@ skip pragmas (comments in the code being checked):
 
 notebooks:
   .ipynb files are checked automatically; violations show cell id and in-cell line
-  number. Cells calling nbdev_export() are skipped, as are cells with a skip pragma:
+  number. Cells calling ship_export() or nbdev_export() are skipped, as are cells with a skip pragma:
   it applies per cell, and works even on a cell that cannot parse, unlike the
   other pragmas, which need parsed source.
   Narrative rules (nbdev notebooks with a `default_exp` cell, and index.ipynb) check
