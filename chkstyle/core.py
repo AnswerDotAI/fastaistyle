@@ -1,9 +1,9 @@
-r"""Style checker and safe auto-fixer for fast.ai Python and nbdev notebook conventions.
+r"""Style checker and safe auto-fixer for fast.ai Python and fastship notebook conventions.
 
 Run `chkstyle` from the command line or call `check_source`, `fix_source`, `check_path`, and `fix_path` from Python. Configure rules under `[tool.chkstyle]` in `pyproject.toml` (merged onto `$XDG_CONFIG_HOME/chkstyle/config.toml`), or suppress inline with `# chkstyle: ignore`, `# chkstyle: ignore-node`, `# chkstyle: off`/`on`, and `# chkstyle: skip`.
 
 ```{python}
-assert check_source("x = 1; y = 2\n", "demo.py")[0][2] == "semicolon"
+assert check_source("x = 1; y = 2\n", "demo.py")[0].rule == "semicolon"
 fixed, n = fix_source("x = 1; y = 2\n", "demo.py", {"semicolon"})
 assert fixed == "x = 1\ny = 2\n" and n == 1
 ```
@@ -11,19 +11,24 @@ assert fixed == "x = 1\ny = 2\n" and n == 1
 # - title: Style checker and fixer
 
 import ast, functools, inspect, io, keyword, math, os, re, sys, tokenize, warnings
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
-from fastcore.nbio import read_nb, write_nb
+from fastcore.basics import PrettyString
+from fastcore.foundation import L
+from fastcore.meta import delegates
+from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, prev_line, read_nb, write_nb
+from fastcore.tools import view_lines
 from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
 from fastcore.xdg import xdg_config_home
 from fastcore.xtras import find_file_parents, md_blocks, md_unwrap
 from rgapi import fd
 
 __all__ = [
-    "Issue", "user_config", "load_config", "iter_py_files",
+    "Issue", "Issues", "user_config", "load_config", "iter_py_files",
     "source_issues", "fix_source", "check_source", "check_file", "fix_file",
     "check_nb", "check_notebook", "fix_nb", "fix_notebook", "check_path", "fix_path",
-    "main", "cli", "SUPPORTED_FIX_RULES",
+    "main", "cli", "SUPPORTED_FIX_RULES", "SAFE_FIX_RULES", "RISKY_FIX_RULES",
 ]
 
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".venv", "venv", "dist", "build"}
@@ -38,26 +43,125 @@ ALL_RULES = "all"
 _FSTART, _FEND, _TSTART, _TEND = (getattr(tokenize, n, None) for n in ("FSTRING_START", "FSTRING_END", "TSTRING_START", "TSTRING_END"))
 STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_END", "TSTRING_MIDDLE", "TSTRING_END") if hasattr(tokenize, n)}
 _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | {t for t in (_FSTART, _TSTART) if t} | STRING_PART_TYPES
-NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
+NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run dangling-colon".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN, MAX_LOOP_LINES = 24, 3, 20
 SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
+RISKY_FIX_RULES = {"continuation-indent", "inefficient-multiline-expression", "unused-import"}
+SAFE_FIX_RULES = SUPPORTED_FIX_RULES - RISKY_FIX_RULES
 COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
     ast.AsyncFunctionDef, ast.ClassDef)
+
+_CATS = ("safe-fix", "risky-fix", "manual", "narrative")
+
+def _cat_str(counts: dict[str, int]) -> str: return ", ".join(f"{c}: {counts[c]}" for c in _CATS if counts.get(c))
+
+def _view_cell_group(grp: list, nb=None, context: int = 0, *, before: int = 0, after: int = 0,
+    summary: bool = False, lnhashs: bool = False, nums: bool = True, maxlen: int = 180) -> str:
+    if context: before = after = context
+    grp = sorted(grp, key=lambda i: i.lineno)
+    first = grp[0]
+    heads = [i._head() for i in grp]
+    ctx_ids = list(dict.fromkeys(cid for i in grp for cid in i.context_ids if cid != first.cell_id))
+    fc = Notebook(nb or first._nb or read_nb(first.path)).find_cells(
+        ids=[*ctx_ids, first.cell_id], before=before, after=after, context=0, maxlen=maxlen)
+    if summary: return "\n".join([*heads, str(FoundCells(fc, matched={first.cell_id}, maxlen=maxlen))])
+    body = [f"{c.id}:{c.cell_type[0]}{dir_tag(c.get('metadata') or {})}:\n{view_lines(c.source, nums=nums, lnhashs=lnhashs)}"
+        if c.id == first.cell_id else repr(CellRow(c, maxlen, kind="context")) for c in fc]
+    return "\n".join([*heads, *body])
 
 @dataclass
 class Issue:
     "A single style violation with an optional safe source edit."
-    rule: str                            # Rule identifier (e.g. `"semicolon"`, `"hard-wrapped-docstring"`)
-    path: str                            # File or notebook cell path label
-    lineno: int                          # 1-based line number of the violation
-    msg: str                             # Human-readable message with optional hint
-    lines: list[str]                     # Offending source lines shown in diagnostics
-    edit: tuple[int, int, str] | None = None # Optional `(start_offset, end_offset, replacement)` safe fix
+    rule: str                                 # Rule identifier (e.g. `"semicolon"`, `"hard-wrapped-docstring"`)
+    path: str                                 # File path label (without `:cell[id]`)
+    lineno: int                               # 1-based line number of the violation
+    msg: str                                  # Human-readable message with optional hint
+    lines: list[str]                          # Offending source lines shown in diagnostics
+    edit: tuple[int, int, str] | None = None  # Optional `(start_offset, end_offset, replacement)` safe fix
+    cell_id: str | None = None                # Notebook cell identifier (`None` for Python files)
+    context_ids: tuple[str, ...] = ()         # Related/preceding cell identifiers for cross-cell rules
+    _nb: object = field(default=None, repr=False, compare=False)
+    _source: str | None = field(default=None, repr=False, compare=False)
 
-    def violation(self) -> tuple:
-        "Return the `(path, lineno, rule, msg, lines)` tuple used by `check_*` functions."
-        return self.path, self.lineno, self.rule, self.msg, self.lines
+    @property
+    def category(self) -> str:
+        if self.rule in NB_NARRATIVE_RULES: return "narrative"
+        if self.edit is None: return "manual"
+        return "safe-fix" if self.rule in SAFE_FIX_RULES else "risky-fix" if self.rule in RISKY_FIX_RULES else "manual"
+
+    @property
+    def loc(self) -> str: return f"{self.path}:cell[{self.cell_id}]" if self.cell_id else self.path
+
+    def preview(self, maxlen: int = 180) -> str:
+        "Compact one-line summary preview of this issue."
+        pre = f"{self.path}:{self.cell_id}:{self.lineno}" if self.cell_id else f"{self.path}:{self.lineno}"
+        return prev_line("\n".join(self.lines), maxlen, f"{pre} [{self.rule}]", " ")
+
+    def _head(self) -> str: return f"# {self.loc}:{self.lineno}: [{self.rule}] {self.msg}"
+
+    def __repr__(self) -> str:
+        head = self._head()
+        return "\n".join([head, *self.lines]) if self.lines else head
+
+    def view(self, context: int = 0, *, before: int = 0, after: int = 0, summary: bool = False,
+        lnhashs: bool = False, nums: bool = True, maxlen: int = 180) -> PrettyString:
+        "Show this issue with full cell or file lines and optional surrounding context."
+        if self.cell_id is not None:
+            return PrettyString(_view_cell_group([self], context=context, before=before, after=after,
+                summary=summary, lnhashs=lnhashs, nums=nums, maxlen=maxlen))
+        if context: before = after = context
+        if summary: return PrettyString(self.preview(maxlen))
+        src = self._source if self._source is not None else Path(self.path).read_text(encoding="utf-8")
+        return PrettyString(f"{self._head()}\n{view_lines(src, max(1, self.lineno - before), self.lineno + max(1, len(self.lines)) - 1 + after, nums=nums, lnhashs=lnhashs)}")
+
+class Issues(L):
+    "Collection of `Issue` objects with compact preview display, `.summary()`, and `.view()`."
+    def __init__(self, items=(), *, file_roots: dict[str, str] | None = None, multi_root: bool = False, maxlen: int = 180):
+        super().__init__(list(items), use_list=True)
+        self.file_roots, self.multi_root, self.maxlen = file_roots, multi_root, maxlen
+
+    def _new(self, items, *args, **kwargs): return type(self)(items, file_roots=self.file_roots, multi_root=self.multi_root, maxlen=self.maxlen)
+
+    def show(self, maxlen: int | None = None, rows: int | None = None) -> PrettyString:
+        "Compact preview rows plus category totals."
+        out = [i.preview(self.maxlen if maxlen is None else maxlen) for i in (self if rows is None else self[:rows])]
+        if rows is not None and len(self) > rows: out.append(f"…({len(self) - rows} more)")
+        out.append(f"{len(self)} issue(s) ({_cat_str(Counter(i.category for i in self))})" if self else "0 issues")
+        return PrettyString("\n".join(out))
+
+    def __repr__(self) -> str: return str(self.show(rows=25))
+
+    def summary(self) -> PrettyString:
+        "Violation totals by category, rule, and file or root path."
+        roots = self.file_roots if self.file_roots is not None else {i.path: i.path for i in self}
+        n_files = len(roots)
+        if not self: return PrettyString(f"0 violations in {n_files} file(s)")
+        by_cat, by_rule, by_group = Counter(i.category for i in self), {}, {}
+        for i in self:
+            rc = by_rule.setdefault(i.rule, {})
+            rc[i.category] = rc.get(i.category, 0) + 1
+            grp = roots.get(i.path, i.path) if self.multi_root else (os.path.relpath(i.path, r) if (r := roots.get(i.path)) and os.path.isdir(r) else i.path)
+            gc = by_group.setdefault(grp, {})
+            gc[i.category] = gc.get(i.category, 0) + 1
+        out = [f"{len(self)} violation(s) in {len({i.path for i in self})}/{n_files} file(s) ({_cat_str(by_cat)})", "", "By rule:"]
+        rw = max(len(r) for r in by_rule)
+        out += [f"  {sum(rc.values()):4d}  {r:<{rw}}  [{next(iter(rc)) if len(rc) == 1 else _cat_str(rc)}]"
+            for r, rc in sorted(by_rule.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]
+        if self.multi_root or n_files > 1:
+            out += ["", "By path:" if self.multi_root else "By file:"]
+            gw = max(len(g) for g in by_group)
+            out += [f"  {sum(gc.values()):4d}  {g:<{gw}}  ({_cat_str(gc)})" for g, gc in sorted(by_group.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]
+        return PrettyString("\n".join(out))
+
+    @delegates(Issue.view)
+    def view(self, context: int = 0, **kwargs) -> PrettyString:
+        "Show every issue with full source and optional surrounding context, printing each notebook cell once."
+        groups, nbs = {}, {}
+        for idx, i in enumerate(self): groups.setdefault((i.path, i.cell_id) if i.cell_id is not None else (None, idx), []).append(i)
+        blocks = [_view_cell_group(g, next((i._nb for i in g if i._nb is not None), None) or nbs.setdefault(g[0].path, read_nb(g[0].path)),
+            context=context, **kwargs) if g[0].cell_id is not None else str(g[0].view(context=context, **kwargs)) for g in groups.values()]
+        return PrettyString("\n\n".join(blocks))
 
 @dataclass
 class _SourceCtx:
@@ -180,11 +284,11 @@ def _with_hint(msg: str, hint: str | None = None) -> str:
     "Attach optional fix hint to violation message."
     return f"{msg} (hint: {hint})" if hint else msg
 
-def _filter_violations(violations: list[tuple], ignored: set[str] | None = None) -> list[tuple]:
-    "Remove ignored violations."
-    if not ignored: return violations
+def _filter_violations(issues: list[Issue], ignored: set[str] | None = None) -> list[Issue]:
+    "Remove ignored issues."
+    if not ignored: return issues
     if ALL_RULES in ignored: return []
-    return [v for v in violations if v[2] not in ignored]
+    return [i for i in issues if i.rule not in ignored]
 
 def _contains_multiline_str(node) -> bool:
     "Check if node or any descendant is a multiline string."
@@ -252,17 +356,15 @@ def _import_name(alias, from_import: bool=False) -> str:
     if alias.asname: return alias.asname
     return alias.name if from_import else alias.name.split(".", 1)[0]
 
-def _base_path(path: str) -> str: return path.split(":cell[", 1)[0]
-
 def _all_args(args) -> list:
     "All arg nodes of a function, including vararg/kwarg."
     return args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg]
 
 def _unused_import_items(tree, path: str) -> list[tuple]:
     "Return unused import `(node, names, kind)` tuples, excluding package `__init__.py`."
-    if os.path.basename(_base_path(path)) == "__init__.py": return []
+    if os.path.basename(path) == "__init__.py": return []
     by_node = {}
-    for scope in Checker(tree, filename=_base_path(path)).deadScopes:
+    for scope in Checker(tree, filename=path).deadScopes:
         if isinstance(scope, ClassScope): continue
         kind = "module" if isinstance(scope, ModuleScope) else "function"
         ab = scope.get("__all__")
@@ -302,6 +404,7 @@ def _line_len_without_spans(line: str, spans: list[tuple]) -> int:
     return len(line) - removed
 
 def _should_skip_file(lines: list[str]) -> bool: return any(_has_pragma(line, "chkstyle: skip") for line in lines[:5])
+def _skip_cell(source: str, lines: list[str]) -> bool: return _should_skip_file(lines) or "nbdev_export()" in source or "ship_export()" in source
 
 def _line_has_pragma(line: str, lineno: int, pragma: str, comments: dict[int, str] | None) -> bool:
     return (pragma in comments.get(lineno, "")) if comments is not None else _has_pragma(line, pragma)
@@ -386,7 +489,7 @@ def _rule_enabled(rule: str, selected: set[str]) -> bool:
     return ALL_RULES in selected or rule in selected
 
 def _all_assign_lines(tree):
-    "Line ranges of __all__ assignments (auto-generated by nbdev)."
+    "Line ranges of __all__ assignments (auto-generated by fastship)."
     lines = set()
     for node in ast.iter_child_nodes(tree):
         is_all = (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
@@ -399,7 +502,7 @@ def _source_ctx(source: str, path: str) -> tuple[_SourceCtx | None, list[Issue]]
     lines = source.splitlines()
     if _should_skip_file(lines): return None, []
     try: tree = ast.parse(source, filename=path)
-    except SyntaxError as e: return None, [Issue("syntax-error", path, e.lineno or 1, f"syntax error: {e.msg}", [])]
+    except SyntaxError as e: return None, [Issue("syntax-error", path, e.lineno or 1, f"syntax error: {e.msg}", [], _source=source)]
     source_lines = source.splitlines(True)
     tokens = _tokenize(source)
     comments = _line_comments(tokens)
@@ -412,7 +515,7 @@ def _source_ctx(source: str, path: str) -> tuple[_SourceCtx | None, list[Issue]]
 def _new_issue(ctx: _SourceCtx, rule: str, lineno: int, msg: str, lines: list[str], edit=None) -> Issue | None:
     "Create issue unless the line is suppressed."
     if lineno in ctx.suppressed: return None
-    return Issue(rule, ctx.path, lineno, msg, lines, edit)
+    return Issue(rule, ctx.path, lineno, msg, lines, edit, _source=ctx.source)
 
 def _append_issue(issues: list[Issue], issue: Issue | None):
     if issue is not None: issues.append(issue)
@@ -862,15 +965,18 @@ def _split_string_issues(ctx: _SourceCtx) -> tuple[list[Issue], list[tuple[int, 
         _append_issue(issues, _new_issue(ctx, "split-string-literal", lineno, msg, ctx.lines[lineno - 1:end_line]))
     return issues, ranges
 
+def _is_standalone_closer(ctx: _SourceCtx, lineno: int, info: dict) -> bool:
+    toks = info["tokens"]
+    if len(toks) != 1 or not info["stack"]: return False
+    tok = toks[0]
+    return tok.type == tokenize.OP and tok.string in ")]}" and not _span_has_comment(ctx, lineno) and ctx.lines[lineno - 1].strip() == tok.string
+
 def _standalone_closer_issues(ctx: _SourceCtx) -> list[Issue]:
     "Issues for closing brackets on their own line."
     issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
-        toks = info["tokens"]
-        if len(toks) != 1 or not info["stack"]: continue
-        tok = toks[0]
-        if tok.type != tokenize.OP or tok.string not in ")]}": continue
-        if _span_has_comment(ctx, lineno) or ctx.lines[lineno - 1].strip() != tok.string: continue
+        if not _is_standalone_closer(ctx, lineno, info): continue
+        tok = info["tokens"][0]
         start,end = _line_span(ctx.source_lines, ctx.offsets, lineno - 1, lineno)
         prev = _line_body(ctx.source_lines[lineno - 2]).rstrip()
         if prev.endswith(",") and _closer_drops_comma(ctx, info["stack"][-1], tok.string): prev = prev[:-1]
@@ -884,15 +990,20 @@ def _continuation_indent_issues(ctx: _SourceCtx) -> list[Issue]:
     "Issues for continuation indentation."
     issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
-        if not info["stack"] or not info["tokens"]: continue
-        first = info["tokens"][0]
-        if first.type == tokenize.OP and first.string in ")]}": continue
+        if not info["stack"] or not info["tokens"] or _is_standalone_closer(ctx, lineno, info): continue
+        toks = info["tokens"]
+        first = toks[0]
         if first.type in STRING_PART_TYPES or first.start[1] != _line_indent(ctx.lines[lineno - 1]): continue
-        expected = _first_line_indent(ctx.lines, info["stack"][-1]) + 4
+        if first.type == tokenize.OP and first.string in ")]}":
+            k = next((i for i, t in enumerate(toks) if not (t.type == tokenize.OP and t.string in ")]}")), len(toks))
+            expected = _first_line_indent(ctx.lines, info["stack"][max(0, len(info["stack"]) - k)])
+            hint = "align closing bracket line with the line that opened the block"
+        else:
+            expected = _first_line_indent(ctx.lines, info["stack"][-1]) + 4
+            hint = "indent continuation lines exactly 4 spaces beyond the line that opened the block"
         if _line_indent(ctx.lines[lineno - 1]) == expected: continue
         start,end = _line_span(ctx.source_lines, ctx.offsets, lineno)
         edit = start, end, " " * expected + ctx.lines[lineno - 1].lstrip() + _line_ending(ctx.source_lines[lineno - 1])
-        hint = "indent continuation lines exactly 4 spaces beyond the line that opened the block"
         _append_issue(issues, _new_issue(ctx, "continuation-indent", lineno, _with_hint("continuation line indent", hint), [ctx.lines[lineno - 1]], edit))
     return issues
 
@@ -911,7 +1022,12 @@ def _class_field_semicolon_line(ctx: _SourceCtx, lineno: int) -> bool:
     stmts = [node for node in stmts if not isinstance(node, ast.ClassDef)]
     return bool(stmts) and all(isinstance(node, ast.AnnAssign) and node in ctx.class_fields for node in stmts)
 
-def _semicolon_issues(ctx: _SourceCtx) -> list[Issue]:
+def _nb_display_semicolon_line(ctx: _SourceCtx, lineno: int) -> bool:
+    "Check if a notebook line has 2 top-level statements ending in a non-call expression."
+    stmts = [n for n in ctx.tree.body if n.lineno <= lineno <= getattr(n, "end_lineno", n.lineno)]
+    return len(stmts) == 2 and isinstance(stmts[1], ast.Expr) and not any(isinstance(n, ast.Call) for n in ast.walk(stmts[1].value))
+
+def _semicolon_issues(ctx: _SourceCtx, notebook: bool = False) -> list[Issue]:
     "Issues for semicolon statement separators."
     issues = []
     tokens = ctx.tokens
@@ -925,6 +1041,7 @@ def _semicolon_issues(ctx: _SourceCtx) -> list[Issue]:
         cols = [c for c in cols if line[c + 1:].strip() and not line[c + 1:].lstrip().startswith("#")]
         if not cols: continue
         if _class_field_semicolon_line(ctx, lineno): continue
+        if notebook and _nb_display_semicolon_line(ctx, lineno): continue
         if line.lstrip().startswith("class "): continue
         edit = None
         if not _span_has_comment(ctx, lineno) and ":" not in line[:min(cols)]:
@@ -982,7 +1099,8 @@ def source_issues(
     source: str,                # Python source string
     path: str,                  # Filename label used in diagnostics
     check_unused: bool = True,  # Check for unused imports via pyflakes?
-    skip_generated: bool = True,# Return `[]` for `# AUTOGENERATED!` nbdev modules?
+    skip_generated: bool = True,# Return `[]` for `# AUTOGENERATED!` fastship modules?
+    notebook: bool = False,     # Apply notebook-cell exemptions (e.g. 2-statement display semicolons)?
 ) -> list[Issue]:               # `Issue` objects carrying optional safe edits
     "Collect style `Issue` objects (with optional safe edits) from Python `source`."
     if skip_generated and _is_generated(source): return []
@@ -995,7 +1113,7 @@ def source_issues(
     issues += _standalone_closer_issues(ctx)
     issues += _continuation_indent_issues(ctx)
     issues += _line_length_issues(ctx)
-    issues += _semicolon_issues(ctx)
+    issues += _semicolon_issues(ctx, notebook)
     builder_issues = _builder_call_issues(ctx)
     issues += builder_issues
     builder_lines = {i.lineno for i in builder_issues}
@@ -1046,25 +1164,25 @@ def check_source(
     source: str,              # Python source string
     path: str,                # Filename label used in diagnostics
     check_unused: bool = True,# Check for unused imports via pyflakes?
-) -> list[tuple]:             # `(path, lineno, rule, msg, lines)` violation tuples
-    "Check Python `source` and return violation tuples."
-    return [issue.violation() for issue in source_issues(source, path, check_unused=check_unused)]
+) -> Issues:                  # `Issues` collection of `Issue` objects
+    "Check Python `source` and return `Issues`."
+    return Issues(source_issues(source, path, check_unused=check_unused))
 
 def _is_generated(source: str) -> bool:
-    "nbdev writes this header into every exported module, after the module docstring when there is one. The notebook is the source to check."
+    "fastship writes this header into every exported module, after the module docstring when there is one. The notebook is the source to check."
     return any(line.startswith("# AUTOGENERATED! DO NOT EDIT!") for line in source.splitlines())
 
 def check_file(
-    path: str,    # Path to a `.py` file
-) -> list[tuple]: # `(path, lineno, rule, msg, lines)` violation tuples
-    "Check a Python file for style violations, skipping `# AUTOGENERATED!` nbdev modules."
+    path: str, # Path to a `.py` file
+) -> Issues:   # `Issues` collection of `Issue` objects
+    "Check a Python file for style violations, skipping `# AUTOGENERATED!` fastship modules."
     return check_source(Path(path).read_text(encoding="utf-8"), path)
 
 def fix_file(
     path: str,          # Path to a `.py` file
     selected: set[str], # Rule IDs to fix (or `{"all"}`)
 ) -> bool:              # `True` when the file was modified on disk
-    "Fix a Python file in place, skipping `# AUTOGENERATED!` nbdev modules."
+    "Fix a Python file in place, skipping `# AUTOGENERATED!` fastship modules."
     p = Path(path)
     fixed, changes = fix_source(p.read_text(encoding="utf-8"), path, selected)
     if not changes: return False
@@ -1092,7 +1210,7 @@ def _neutralize_ipython(lines: list[str]) -> list[str]:
             break
         else: return [line[:-1] for line in lines]
 
-def _cell_issues(source, path, check_unused=False, masked=None):
+def _cell_issues(source, path, check_unused=False, masked=None, cell_id=None, nb=None):
     "Check Python around magics; never propose an edit spanning a command."
     if source.lstrip().startswith("%%"): return []
     original = source.splitlines(True)
@@ -1100,13 +1218,15 @@ def _cell_issues(source, path, check_unused=False, masked=None):
     offsets = _line_offsets(source)
     protected = {i for i, (a, b) in enumerate(zip(original, masked)) if a.rstrip("\r\n") != b}
     parsed = "".join(b + a[len(a.rstrip("\r\n")):] for a, b in zip(original, masked))
-    issues = source_issues(parsed, path, check_unused, skip_generated=False)
+    issues = source_issues(parsed, path, check_unused, skip_generated=False, notebook=True)
     def touches_command(issue):
         for i in protected:
             if issue.lineno - 1 <= i < issue.lineno - 1 + max(1, len(issue.lines)): return True
             if issue.edit and issue.edit[0] < offsets[i] + len(original[i]) and issue.edit[1] > offsets[i]: return True
         return False
-    return [issue for issue in issues if not touches_command(issue)]
+    res = [issue for issue in issues if not touches_command(issue)]
+    for issue in res: issue.cell_id, issue._nb, issue._source = cell_id, nb, source
+    return res
 
 def _notebook_cells(nb, path: str) -> tuple[list[dict], list[dict], bool]:
     "Single-pass notebook cell metadata for style, import, and narrative checks."
@@ -1114,7 +1234,10 @@ def _notebook_cells(nb, path: str) -> tuple[list[dict], list[dict], bool]:
     for cell in nb.cells:
         source, typ = cell.source, cell.cell_type
         if typ == "markdown":
-            if source.strip(): narr_cells.append(dict(typ="md"))
+            if not source.strip(): continue
+            d, orig_lines = cell.directives, source.splitlines()
+            narr_cells.append(dict(typ="md", id=cell.get("id", "unknown"), path=path, source=source, orig_lines=orig_lines,
+                comments={}, export=bool(NB_EXPORT_KEYS & d.keys()), hide="hide" in d, skip=_should_skip_file(orig_lines)))
             continue
         if typ != "code": continue
         d = cell.directives
@@ -1123,19 +1246,18 @@ def _notebook_cells(nb, path: str) -> tuple[list[dict], list[dict], bool]:
         orig_lines = source.splitlines()
         n_raw = sum(1 for l in orig_lines if l.strip() and not l.lstrip().startswith("#|"))
         cell_id = cell.get("id", "unknown")
-        cell_path = f"{path}:cell[{cell_id}]"
         is_magic = source.lstrip().startswith("%%")
         lines = orig_lines if is_magic else _neutralize_ipython(orig_lines)
         neut = "\n".join(lines)
         tree, tokens = None, []
         if not is_magic:
-            try: tree = ast.parse(neut, filename=cell_path)
+            try: tree = ast.parse(neut, filename=f"{path}:cell[{cell_id}]")
             except SyntaxError: pass
             tokens = _tokenize(neut)
         n = sum(1 for t in tokens if t.type == tokenize.NEWLINE) if tree else n_raw
-        entry = dict(typ="code", id=cell_id, path=cell_path, source=neut, lines=lines, original=source, orig_lines=orig_lines,
+        entry = dict(typ="code", id=cell_id, path=path, source=neut, lines=lines, original=source, orig_lines=orig_lines,
             tree=tree, tokens=tokens, comments=_line_comments(tokens), n=n, export=bool(NB_EXPORT_KEYS & d.keys()),
-            hide="hide" in d, skip=_should_skip_file(orig_lines) or "nbdev_export()" in neut or "ship_export()" in neut,
+            exportd="exportd" in d, exports="exports" in d, hide="hide" in d, skip=_skip_cell(neut, orig_lines),
             mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or d.get("eval", "").lower() == "false")
         if not is_magic: code_cells.append(entry)
         if n_raw: narr_cells.append(entry)
@@ -1151,11 +1273,11 @@ def _combine_notebook_cells(cells: list[dict]) -> tuple[str, dict]:
         if i != len(cells) - 1: combined.append("")
     return "\n".join(combined), line_map
 
-def _notebook_node_location(node, line_map: dict) -> tuple[str, int, list]:
+def _notebook_node_location(node, line_map: dict) -> tuple[dict, int, list]:
     "Map a combined-source node back to its notebook cell."
     cell, lineno = line_map[node.lineno]
     end = lineno + getattr(node, "end_lineno", node.lineno) - node.lineno
-    return cell["path"], lineno, cell["lines"][lineno - 1:end]
+    return cell, lineno, cell["lines"][lineno - 1:end]
 
 def _first_non_export_import_cell_id(cells: list[dict]) -> str | None:
     "First non-exported cell with top-level import/from statements."
@@ -1163,7 +1285,7 @@ def _first_non_export_import_cell_id(cells: list[dict]) -> str | None:
         if cell["tree"] and any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in cell["tree"].body): return cell["id"]
     return None
 
-def _check_notebook_unused_imports(cells: list[dict], path: str, violations: list[tuple]):
+def _check_notebook_unused_imports(cells: list[dict], path: str, nb, issues: list[Issue]):
     "Check unused imports across exported notebook cells; a skipped cell still counts as a user of imports but gets no issues of its own."
     export_cells = [cell for cell in cells if cell["export"]]
     if not export_cells: return
@@ -1180,33 +1302,33 @@ def _check_notebook_unused_imports(cells: list[dict], path: str, violations: lis
         try: all_tree = ast.parse(f"{export_source}\n{non_export_source}", filename=path)
         except SyntaxError: all_tree = None
         if all_tree is not None:
-            used_in_all = {(v.source.lineno, v.name) for s in Checker(all_tree, filename=_base_path(path)).deadScopes
+            used_in_all = {(v.source.lineno, v.name) for s in Checker(all_tree, filename=path).deadScopes
                 if isinstance(s, ModuleScope) for v in s.values() if isinstance(v, Importation) and v.used}
     move_hint = "move imports used only in non-exported cells into a non-exported imports cell"
     if target_cell_id: move_hint = f"move imports used only in non-exported cells to cell {target_cell_id}"
     for node,unused,kind in _unused_import_items(export_tree, path):
         if node.lineno in suppressed: continue
-        cell_path, lineno, node_src = _notebook_node_location(node, line_map)
+        cell, lineno, node_src = _notebook_node_location(node, line_map)
         moved = [name for name in unused if kind == "module" and (node.lineno, name) in used_in_all]
         dead = [name for name in unused if name not in moved]
         if moved:
             msg = _with_hint(f"exported-cell import only used in non-exported cells: {', '.join(moved)}", move_hint)
-            violations.append((cell_path, lineno, "exported-import-nonexport", msg, node_src))
+            issues.append(Issue("exported-import-nonexport", cell["path"], lineno, msg, node_src, cell_id=cell["id"], _nb=nb))
         if dead:
             msg = _with_hint(f"unused import: {', '.join(dead)}", UNUSED_IMPORT_HINT)
-            violations.append((cell_path, lineno, "unused-import", msg, node_src))
+            issues.append(Issue("unused-import", cell["path"], lineno, msg, node_src, cell_id=cell["id"], _nb=nb))
 
-def _check_notebook_mixed_imports(cells: list[dict], violations: list[tuple]):
-    "Flag non-exported cells mixing top-level imports with other code (nbdev's mixed imports+computations warning)."
+def _check_notebook_mixed_imports(cells: list[dict], nb, issues: list[Issue]):
+    "Flag non-exported cells mixing top-level imports with other code (fastship's mixed imports+computations warning)."
     for cell in cells:
         if cell["skip"] or cell["mix_exempt"] or not cell["tree"]: continue
         body = cell["tree"].body
         imports = [node for node in body if isinstance(node, (ast.Import, ast.ImportFrom))]
-        if not imports or not any(isinstance(node, (ast.Expr, ast.Assign)) for node in body): continue
+        if not imports or len(imports) == len(body): continue
         lineno = imports[0].lineno
         if lineno in _suppressed_lines(cell["lines"], cell["comments"] or None): continue
         msg = _with_hint("cell mixes imports and other code", "put imports in their own cell")
-        violations.append((cell["path"], lineno, "mixed-imports", msg, [cell["lines"][lineno - 1]]))
+        issues.append(Issue("mixed-imports", cell["path"], lineno, msg, [cell["lines"][lineno - 1]], cell_id=cell["id"], _nb=nb))
 
 def _docment_lines(tree) -> set[int]:
     "Lines whose trailing comments are docments: def headers and annotated assignments."
@@ -1228,9 +1350,10 @@ def _first_code_lineno(cell: dict) -> int:
     "1-based first non-blank, non-directive line of a cell."
     return next(i for i, l in enumerate(cell["orig_lines"], 1) if l.strip() and not l.lstrip().startswith("#|"))
 
-def _narr_issue(cell: dict, lineno: int, rule: str, msg: str, hint: str, violations: list):
+def _narr_issue(cell: dict, lineno: int, rule: str, msg: str, hint: str, issues: list[Issue], nb, context_ids: tuple[str, ...] = ()):
     if lineno in _suppressed_lines(cell["orig_lines"], cell["comments"] or None): return
-    violations.append((cell["path"], lineno, rule, _with_hint(msg, hint), [cell["orig_lines"][lineno - 1]]))
+    issues.append(Issue(rule, cell["path"], lineno, _with_hint(msg, hint), [cell["orig_lines"][lineno - 1]],
+        cell_id=cell["id"], context_ids=context_ids, _nb=nb))
 
 def _statement_score(tree) -> int:
     "Score tiny functions as 1 total; otherwise definitions cost 3 and other statements 1."
@@ -1245,64 +1368,135 @@ def _statement_score(tree) -> int:
         if len(body) == 1 and sum(isinstance(o, ast.stmt) for o in ast.walk(body[0])) == 1: score -= 3
     return score
 
-def _check_notebook_narrative(cells: list[dict], has_exp: bool, path: str, violations: list):
-    "Narrative rules for nbdev docs notebooks: keep cells small and interleave markdown prose with the code."
+def _is_show_doc_cell(body: list) -> bool:
+    "True when every top-level statement in a cell is a `show_doc(...)` call."
+    return bool(body) and all(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and (
+        getattr(s.value.func, "id", None) == "show_doc" or getattr(s.value.func, "attr", None) == "show_doc") for s in body)
+
+def _def_weight(node) -> float:
+    "Private single-line defs count as 0.5 toward `too-many-defs`; other top-level defs/classes count as 1."
+    priv = node.name.startswith("_") and not node.name.endswith("_")
+    return 0.5 if priv and getattr(node, "end_lineno", node.lineno) == node.lineno and len(node.body) == 1 else 1
+
+def _md_blocks_nb(src: str) -> list: return [b for b in md_blocks(src) if b.kind != "blank"]
+
+def _dangling_colon_reason(cells: list[dict], idx: int) -> str | None:
+    "Why a trailing-colon markdown cell has no visible example following it, or None if valid."
+    c, nxt = cells[idx], cells[idx + 1] if idx + 1 < len(cells) else None
+    if c["export"]:
+        for n in cells[idx + 1:]:
+            if n["typ"] == "md" and n["export"]: break
+            if n["typ"] == "code" and n["exportd"]: return None
+    if nxt is None: return "end of notebook"
+    if nxt["hide"]: return "a hidden cell"
+    if nxt["typ"] == "md":
+        if nbs := _md_blocks_nb(nxt["source"]):
+            b0, f0 = nbs[0], nbs[0].lines[0].lstrip()
+            if b0.kind == "fence" or f0.startswith("![") or (b0.kind == "block" and not f0.startswith("#")): return None
+        return "a markdown cell"
+    if nxt["exportd"] or nxt["exports"] or not nxt["export"]: return None
+    prev = cells[idx - 1] if idx > 0 else None
+    prev_hd = prev and prev["typ"] == "md" and (pbs := _md_blocks_nb(prev["source"])) and all(l.lstrip().startswith("#") for b in pbs for l in b.lines)
+    if c["source"].lstrip().startswith("#") or prev_hd: return None
+    return "an exported cell"
+
+def _check_dangling_colons(cells: list[dict], nb, issues: list[Issue]):
+    "Flag visible markdown ending in `:` without a following visible example or matching `#| exportd`."
+    for idx, c in enumerate(cells):
+        if c["typ"] != "md" or c["hide"] or c["skip"] or re.search(r"<!--[^>]*chkstyle:\s*(?:skip|ignore)", c["source"]): continue
+        bs = _md_blocks_nb(c["source"])
+        if not bs or bs[-1].kind == "fence": continue
+        line = bs[-1].lines[-1].rstrip()
+        if not line.endswith(":") or line.endswith("::") or line.lstrip().startswith("#"): continue
+        if not (reason := _dangling_colon_reason(cells, idx)): continue
+        lineno = bs[-1].start + len(bs[-1].lines)
+        ctx_ids = (cells[idx + 1]["id"],) if idx + 1 < len(cells) else ()
+        msg = _with_hint(f"markdown ending in ':' followed by {reason}", "add a visible example after ':', move function prose after its definition, or end with '.'")
+        issues.append(Issue("dangling-colon", c["path"], lineno, msg, [c["orig_lines"][lineno - 1]], cell_id=c["id"], context_ids=ctx_ids, _nb=nb))
+
+def _check_notebook_narrative(cells: list[dict], has_exp: bool, path: str, nb, issues: list[Issue]):
+    "Narrative rules for fastship docs notebooks: keep cells small and interleave markdown prose with the code."
     if not (os.path.basename(path) == "index.ipynb" or has_exp): return
-    cells = [c for c in cells if c["typ"] == "md" or not (c["skip"] or c["hide"])]
-    score = ex_run = 0
-    markdown = False
+    _check_dangling_colons(cells, nb, issues)
+    cells = [c for c in cells if not (c["skip"] or c["hide"])]
+    score = run_defs = ex_run = 0
+    ex_ids, run_cells, markdown = [], [], False
+    def flush_run():
+        nonlocal score, run_defs, run_cells
+        if score > MAX_IMPLEMENTATION_SCORE:
+            first, last = run_cells[0], run_cells[-1]
+            multi = len(run_cells) > 1
+            span = f" across {len(run_cells)} exported cells" if multi else ""
+            d_str = f", {run_defs} def{'s' if run_defs != 1 else ''}" if run_defs else ""
+            ids = f"{first['id']}..{last['id']}, " if multi else ""
+            _narr_issue(first, _first_code_lineno(first), "long-implementation-run",
+                f"exported statement score {score}{span}{d_str} ({ids}limit {MAX_IMPLEMENTATION_SCORE})",
+                "review the amount of implementation between lessons, not individual cell boundaries",
+                issues, nb, tuple(r["id"] for r in run_cells[1:]))
+        score, run_defs, run_cells = 0, 0, []
     for c in cells:
         if c["typ"] == "md":
-            ex_run, markdown = 0, True
+            ex_run, ex_ids, markdown = 0, [], True
             continue
         body = c["tree"].body if c["tree"] else []
         n = _statement_score(c["tree"]) if c["tree"] else c["n"]
         defs = [node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-        if len(defs) > MAX_CELL_DEFS:
-            _narr_issue(c, defs[MAX_CELL_DEFS].lineno, "too-many-defs",
-                f"cell has {len(defs)} top-level definitions", "give each idea its own cell", violations)
+        def_score, over = 0, None
+        for d in defs:
+            def_score += _def_weight(d)
+            if over is None and def_score > MAX_CELL_DEFS: over = d
+        if over is not None:
+            w = f" (weighted {def_score:g})" if def_score != len(defs) else ""
+            _narr_issue(c, over.lineno, "too-many-defs",
+                f"cell has {len(defs)} top-level definitions{w}", "give each idea its own cell", issues, nb)
         if c["export"]:
-            prev, score, ex_run = score, score + n, 0
-            if n: markdown = False
+            score, ex_run, ex_ids = score + n, 0, []
+            if n:
+                run_cells.append(c)
+                run_defs += len(defs)
+                markdown = False
             if c["n"] > MAX_EXPORT_CELL_LINES:
                 _narr_issue(c, _first_code_lineno(c), "long-exported-cell", f"exported cell has {c['n']} code lines",
-                    "split it, e.g. adding methods with @patch", violations)
-            if prev <= MAX_IMPLEMENTATION_SCORE < score:
-                _narr_issue(c, _first_code_lineno(c), "long-implementation-run",
-                    f"exported statement score {score} since the last markdown/lesson pair (limit {MAX_IMPLEMENTATION_SCORE})",
-                    "review the amount of implementation between lessons, not individual cell boundaries", violations)
+                    "split it, e.g. adding methods with @patch", issues, nb)
         else:
-            if n and markdown: score, markdown = 0, False
+            if n and markdown:
+                flush_run()
+                markdown = False
             if c["n"] > MAX_EXAMPLE_CELL_LINES:
                 _narr_issue(c, _first_code_lineno(c), "long-example-cell", f"example cell has {c['n']} code lines",
-                    "split it and show the intermediate results", violations)
+                    "split it and show the intermediate results", issues, nb)
             lineno = _cell_comment_lineno(c["tokens"], c["tree"])
             if lineno:
                 _narr_issue(c, lineno, "comment-in-example", "comment in example cell",
-                    "grow it into a markdown cell, splitting the cell if needed", violations)
-            if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in body): continue
+                    "grow it into a markdown cell, splitting the cell if needed", issues, nb)
+            if _is_show_doc_cell(body):
+                ex_run, ex_ids = 0, []
+                continue
+            if c["exportd"] or any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in body): continue
             ex_run += 1
+            ex_ids.append(c["id"])
             if ex_run == MAX_EXAMPLE_RUN + 1:
                 _narr_issue(c, _first_code_lineno(c), "example-run",
-                    f"more than {MAX_EXAMPLE_RUN} example cells in a row", "introduce what the examples show in markdown", violations)
+                    f"more than {MAX_EXAMPLE_RUN} example cells in a row", "introduce what the examples show in markdown", issues, nb, tuple(ex_ids[:-1]))
+    flush_run()
 
 def check_nb(
     nb,                           # In-memory `fastcore.nbio.Notebook` object
     path: str = "notebook.ipynb", # Label used in diagnostics
-) -> list[tuple]:                 # `(cell_path, lineno, rule, msg, lines)` violation tuples
-    "Check an in-memory Jupyter notebook for code style, import, and nbdev narrative violations."
+) -> Issues:                      # `Issues` collection of `Issue` objects
+    "Check an in-memory Jupyter notebook for code style, import, and fastship narrative violations."
     cells, narr_cells, has_exp = _notebook_cells(nb, path)
-    violations = [issue.violation() for cell in cells if not cell["skip"]
-        for issue in _cell_issues(cell["original"], cell["path"], masked=cell["lines"])]
-    _check_notebook_unused_imports(cells, path, violations)
-    _check_notebook_mixed_imports(cells, violations)
-    _check_notebook_narrative(narr_cells, has_exp, path, violations)
-    return violations
+    issues = [issue for cell in cells if not cell["skip"]
+        for issue in _cell_issues(cell["original"], path, masked=cell["lines"], cell_id=cell["id"], nb=nb)]
+    _check_notebook_unused_imports(cells, path, nb, issues)
+    _check_notebook_mixed_imports(cells, nb, issues)
+    _check_notebook_narrative(narr_cells, has_exp, path, nb, issues)
+    return Issues(issues)
 
 def check_notebook(
-    path: str,    # Path to a `.ipynb` notebook
-) -> list[tuple]: # `(cell_path, lineno, rule, msg, lines)` violation tuples
-    "Check a Jupyter notebook file for code style, import, and nbdev narrative violations."
+    path: str, # Path to a `.ipynb` notebook
+) -> Issues:   # `Issues` collection of `Issue` objects
+    "Check a Jupyter notebook file for code style, import, and fastship narrative violations."
     return check_nb(read_nb(path), path)
 
 def fix_nb(
@@ -1313,7 +1507,7 @@ def fix_nb(
     "Fix an in-memory Jupyter notebook's code cells in place."
     changed = False
     for cell in nb.cells:
-        if cell.cell_type != "code": continue
+        if cell.cell_type != "code" or _skip_cell(cell.source, cell.source.splitlines()): continue
         fixed, changes = fix_source(cell.source, f"{path}:cell[{cell.get('id', 'unknown')}]", selected - {"unused-import"}, notebook=True)
         if not changes: continue
         cell.source, changed = fixed, True
@@ -1330,8 +1524,8 @@ def fix_notebook(
     return True
 
 def check_path(
-    path: str,     # Path to a `.py` or `.ipynb` file
-) -> list[tuple]:  # `(path, lineno, rule, msg, lines)` violation tuples
+    path: str, # Path to a `.py` or `.ipynb` file
+) -> Issues:   # `Issues` collection of `Issue` objects
     "Check a single `.py` or `.ipynb` file for style violations."
     return check_notebook(path) if path.endswith(".ipynb") else check_file(path)
 
@@ -1342,10 +1536,9 @@ def fix_path(
     "Fix a single `.py` or `.ipynb` file in place."
     return fix_notebook(path, selected) if path.endswith(".ipynb") else fix_file(path, selected)
 
-def _cfg_root(paths: list[str]) -> str:
-    if len(paths) != 1: return "."
-    p = find_file_parents("pyproject.toml", paths[0])
-    return str(p) if p else (paths[0] if os.path.isdir(paths[0]) else ".")
+def _cfg_root(root: str) -> str:
+    p = find_file_parents("pyproject.toml", root)
+    return str(p) if p else (root if os.path.isdir(root) else ".")
 
 def _as_list(value) -> list[str]:
     "Normalize config/CLI list values."
@@ -1365,7 +1558,8 @@ def _rule_set(*values) -> set[str]:
 def _fix_rule_set(enabled: bool, cli_rules, cfg: dict) -> set[str]:
     "Rules selected for fixing."
     if not enabled: return set()
-    rules = _rule_set(cli_rules) or _rule_set(cfg.get("fix")) or {ALL_RULES}
+    rules = _rule_set(cli_rules) or _rule_set(cfg.get("fix"))
+    if not rules: return SAFE_FIX_RULES
     return SUPPORTED_FIX_RULES if ALL_RULES in rules else rules & SUPPORTED_FIX_RULES
 
 _HELP_EPILOG = r'''config (pyproject.toml):
@@ -1374,6 +1568,8 @@ _HELP_EPILOG = r'''config (pyproject.toml):
   the same keys at top level for every project; a project's lists add to it, and its other keys win.
   CLI skip flags override config; --ignore adds to it.
   Use --show-rule to see each violation's rule id (what ignore, fix, and --fix-rule take).
+  Bare --fix runs safe fixers only; pass --fix-rule (or --fix-rule all) for risky fixers (continuation-indent, inefficient-multiline-expression, unused-import).
+  Use --summary for compact counts by category, rule, and file or root path.
 
 skip pragmas (comments in the code being checked):
   x = 1  # chkstyle: ignore           ignore this line (or put the pragma alone on the line above)
@@ -1386,7 +1582,7 @@ notebooks:
   number. Cells calling ship_export() or nbdev_export() are skipped, as are cells with a skip pragma:
   it applies per cell, and works even on a cell that cannot parse, unlike the
   other pragmas, which need parsed source.
-  Narrative rules (nbdev notebooks with a `default_exp` cell, and index.ipynb) check
+  Narrative rules (fastship notebooks with a `default_exp` cell, and index.ipynb) check
   that markdown prose accompanies the code; nb-narrative = false in config disables them all.
 
 Exit status is 1 when violations are found. Full rule list with examples: README.md.
@@ -1394,7 +1590,6 @@ Exit status is 1 when violations are found. Full rule list with examples: README
 
 
 """## CLI"""
-
 
 def main(
     argv: list[str], # Argument vector including program name (e.g. `sys.argv`)
@@ -1407,33 +1602,46 @@ def main(
     parser.add_argument("--skip-path", action="append", default=None, help="Path to skip (repeatable)")
     parser.add_argument("--skip-path-re", help="Regex to skip normalized paths (uses Python re.match)")
     parser.add_argument("--ignore", action="append", default=None, help="Rule id to ignore (repeatable or comma-separated)")
-    parser.add_argument("--fix", action="store_true", help="Fix files in place before checking")
+    parser.add_argument("--fix", action="store_true", help="Fix safe mechanical violations in place before checking (use --fix-rule for risky fixers)")
     parser.add_argument("--fix-rule", action="append", default=None, help="Rule id to fix (repeatable or comma-separated)")
     parser.add_argument("--show-rule", action="store_true", help="Show rule ids in violation output")
+    parser.add_argument("--summary", action="store_true", help="Print violation counts by category, rule, and file/path")
+    parser.add_argument("--context", type=int, default=None, help="Show full offending cells/lines with N surrounding cells/lines")
     args = parser.parse_args(argv[1:])
-    cfg = load_config(_cfg_root(args.paths))
-    if cfg.get("disabled"): return 0
-    skip_path_re = args.skip_path_re or cfg.get("skip-path-re")
-    skip_paths = args.skip_path if args.skip_path is not None else cfg.get("skip_paths", [])
-    ignored = _rule_set(cfg.get("ignore"), args.ignore)
-    if not cfg.get("nb-narrative", cfg.get("nb_narrative", True)): ignored |= NB_NARRATIVE_RULES
-    fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg)
-    all_violations = []
-    targets = (path for root in args.paths
-        for path in ([root] if os.path.isfile(root) else iter_py_files(root, skip_path_re, skip_paths)))
-    for path in dict.fromkeys(targets):
-        if fix_rules: fix_path(path, fix_rules)
-        all_violations += check_path(path)
-    all_violations = _filter_violations(all_violations, ignored)
-    for path, lineno, rule, msg, lines in sorted(all_violations, key=lambda v: v[:4]):
-        print(f"# {path}:{lineno}: [{rule}] {msg}" if args.show_rule else f"# {path}:{lineno}: {msg}")
-        for line in lines: print(line)
-    print(f"found {len(all_violations)} potential violation(s)")
-    if all_violations:
+    all_issues, file_roots, enabled = [], {}, False
+    for root in args.paths:
+        cfg = load_config(_cfg_root(root))
+        if cfg.get("disabled"): continue
+        enabled = True
+        skip_path_re = args.skip_path_re or cfg.get("skip-path-re")
+        skip_paths = args.skip_path if args.skip_path is not None else cfg.get("skip_paths", [])
+        ignored = _rule_set(cfg.get("ignore"), args.ignore)
+        if not cfg.get("nb-narrative", cfg.get("nb_narrative", True)): ignored |= NB_NARRATIVE_RULES
+        fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg)
+        label = root.rstrip("/") or root
+        for path in ([root] if os.path.isfile(root) else iter_py_files(root, skip_path_re, skip_paths)):
+            if path in file_roots: continue
+            file_roots[path] = label
+            if fix_rules: fix_path(path, fix_rules)
+            all_issues += _filter_violations(check_path(path), ignored)
+    if not enabled: return 0
+    issues = Issues(sorted(all_issues, key=lambda i: (i.loc, i.lineno, i.rule, i.msg)),
+        file_roots=file_roots, multi_root=len(args.paths) > 1 and any(os.path.isdir(p) for p in args.paths))
+    if args.summary:
+        print(issues.summary())
+        return 1 if issues else 0
+    if args.context is not None:
+        if issues: print(issues.view(args.context))
+    else:
+        for i in issues:
+            print(f"# {i.loc}:{i.lineno}: [{i.rule}] {i.msg}" if args.show_rule else f"# {i.loc}:{i.lineno}: {i.msg}")
+            for line in i.lines: print(line)
+    print(f"found {len(issues)} potential violation(s)")
+    if issues:
         print("Style guidance: fix violations in the spirit of the fast.ai style guide.")
         print("Aim for code that is elegant, readable, and concise, not merely checker-compliant.")
         print("Never apply a change that satisfies chkstyle but makes the code less clear.")
-    return 1 if all_violations else 0
+    return 1 if issues else 0
 
 def cli() -> None:
     "Console entrypoint (`chkstyle`) running `main(sys.argv)` and exiting with its status code."

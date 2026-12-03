@@ -7,7 +7,7 @@ import pytest
 
 
 def _source(src): return textwrap.dedent(src).lstrip()
-def _rules(issues): return {v[2] for v in issues}
+def _rules(issues): return {v.rule for v in issues}
 def _check(src): return chkstyle.check_source(_source(src), "t.py")
 
 def _write(root, name, src):
@@ -56,8 +56,12 @@ def test_source_rewrite_preserves_results_and_reaches_a_stable_clean_source():
             a = math.floor(singleton[0]); b = ceil(weights[0])
             if xs:
                 a += cfg["offset"]
+            def _mul(x,  # factor
+                     y,  # value
+                    )->int:
+                return x * y
             return json.loads(json.dumps(dict(
-                value=a * b * cfg["scale"],
+                value=_mul(a * b, cfg["scale"]),
                 label=cfg["label"])))
         ''')
     expected = {"consecutive-short-imports", "unused-import", "multi-line-from-import", "single-line-docstring",
@@ -68,7 +72,7 @@ def test_source_rewrite_preserves_results_and_reaches_a_stable_clean_source():
     assert _check(fixed) == []
     before, after = _run(src), _run(fixed)
     for xs in ([], [1, 2, 3]): assert before["summarize"](xs) == after["summarize"](xs)
-    assert "def summarize(xs: list[list]):" in fixed and "→ next" in fixed
+    assert "def summarize(xs: list[list]):" in fixed and "\n    )->int:\n" in fixed and "→ next" in fixed
 
 
 def test_source_rewrite_protects_field_contracts_comments_and_literal_contents():
@@ -97,7 +101,10 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
         invalid_kwargs = {"class": 1, "b": 2, "c": 3}
         duplicate_keys = {"a": 1, "a": 2, "b": 3}
         ''')
-    assert _rules(_check(src)) == {"lhs-assignment-annotation", "closing-bracket"}
+    issues = _check(src)
+    assert _rules(issues) == {"lhs-assignment-annotation", "closing-bracket"}
+    assert all(i.category == "manual" for i in issues) and "[manual]" in str(issues.summary())
+    assert "[safe-fix: 1, manual: 1]" in str(_check("a = 1; b = 2\ntry: a = 1; b = 2\nexcept Exception: pass\n").summary())
     fixed = _fix(src)
     assert fixed == src
     ns = _run(fixed)
@@ -150,7 +157,9 @@ def test_width_decisions_distinguish_code_from_literal_and_comment_tokens():
         fixed = _fix(src, ["single-statement-body"])
         assert fixed == (src.replace(":\n    ", ": ") if width == 80 else src)
     src = f"a = '{'x' * 180}'\nb = f'prefix {{x}} {'y' * 180}'\nc = 1 # {'z' * 220}\n{'v' * 161} = 'x' # comment\n"
-    assert [(v[2], v[1]) for v in _check(src)] == [("line-too-long", 4)]
+    res = _check(src)
+    assert [(v.rule, v.lineno) for v in res] == [("line-too-long", 4)]
+    assert "3: c = 1" in str(res.view(before=1)) and "1 issue(s)" in repr(res) and "By rule:" in str(res.summary())
     wide = _source('''
         result = send({
             'client_id': client['client_id'], 'redirect_uri': redirect_uri, 'response_type': 'code',
@@ -180,7 +189,7 @@ def test_pragmas_and_generated_headers_protect_sources_from_checking_and_fixing(
         text = "chkstyle: off"
         answer: int = 4
         ''')
-    assert [(v[2], v[1]) for v in _check(src)] == [("lhs-assignment-annotation", 12)]
+    assert [(v.rule, v.lineno) for v in _check(src)] == [("lhs-assignment-annotation", 12)]
     fixed = _fix(src)
     assert fixed == src.replace("answer: int", "answer")
     assert _check(fixed) == []
@@ -209,7 +218,7 @@ def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes
                     case 1: return value
             return value
         ''')
-    assert [v[3].split(" (hint:")[0] for v in _check(src) if v[2] == "unused-import"] == ["unused import: math, re"]
+    assert [v.msg.split(" (hint:")[0] for v in _check(src) if v.rule == "unused-import"] == ["unused import: math, re"]
     fixed = _fix(src, ["unused-import"])
     assert "import os, sys, pathlib, json\n" in fixed and "unused-import" not in _rules(_check(fixed))
     assert _run(src)["xs"] == _run(fixed)["xs"] == [0, 1, 2]
@@ -226,31 +235,35 @@ def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_loc
     sources = ["v = %apl ⍳3\nx: int = 2", "files = !ls\ny: int = 3", "len??\nz: int = 4",
         "if ready:\n    v = %apl ⍳3\nx: int = 5", 'text = """literal\n%apl ⍳3\n"""\nx: int = 6',
         "!codex exec --json \\\n    -c key=val \\\n    'p' > out.jsonl\nz: int = 7", "%%bash\nls | wc -l", "# chkstyle: skip\nnot valid Python!\n",
-        "a = 1; b = 2"]
+        "import nbdev; nbdev.nbdev_export()", "import fastship; fastship.ship_export()",
+        "x = load(); x", "x = load(); show(x)", "x = 1; y = 2; x", "a = 1; b = 2"]
     nb = _nb(sources)
     issues = chkstyle.check_nb(nb, "t.ipynb")
     assert "syntax-error" not in _rules(issues)
-    assert [(v[0].split(":cell")[1], v[1]) for v in issues if v[2] == "lhs-assignment-annotation"] == [
-        ("[cell0]", 2), ("[cell1]", 2), ("[cell2]", 2), ("[cell3]", 3), ("[cell4]", 4), ("[cell5]", 4)]
+    assert [(v.cell_id, v.lineno) for v in issues if v.rule == "lhs-assignment-annotation"] == [
+        ("cell0", 2), ("cell1", 2), ("cell2", 2), ("cell3", 3), ("cell4", 4), ("cell5", 4)]
     assert chkstyle.fix_nb(nb, {"lhs-assignment-annotation", "single-statement-body", "semicolon"}, "t.ipynb")
-    assert [c.source for c in nb.cells] == [s.replace(": int", "") for s in sources[:-1]] + ["a = 1\nb = 2"]
+    assert [c.source for c in nb.cells] == [s.replace(": int", "") for s in sources[:-3]] + ["x = load()\nshow(x)", "x = 1\ny = 2\nx", "a = 1\nb = 2"]
     assert chkstyle.check_nb(nb, "t.ipynb") == []
     before = [c.source for c in nb.cells]
     assert not chkstyle.fix_nb(nb, {"all"}, "t.ipynb") and [c.source for c in nb.cells] == before
+    assert _rules(chkstyle.check_source("x = load(); x\n", "t.py")) == {"semicolon"}
 
 
 def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cells():
     nb = _nb(["#| export\nimport os, sys, math\n", "import json\n", "print(sys.version_info)\n",
         dict(source="print(os.getcwd())\n", metadata={"nbdev": {"export": "true"}}),
-        "import pathlib\nprint(pathlib.Path('.'))\n", "#| exec_doc\nimport typing\nprint(typing.Any)\n",
+        "from contextlib import nullcontext\nwith nullcontext(): pass\n", "#| exec_doc\nimport typing\nprint(typing.Any)\n",
         "#| export\n# chkstyle: skip\nprint(math.pi)\n",
         "import nbdev; nbdev.nbdev_export()\n"])
     issues = chkstyle.check_nb(nb, "t.ipynb")
-    assert [(v[2], v[0].split(":cell")[1], v[1]) for v in issues] == [
-        ("exported-import-nonexport", "[cell0]", 2), ("mixed-imports", "[cell4]", 1)]
-    assert "sys" in issues[0][3] and "cell1" in issues[0][3]
+    assert [(v.rule, v.cell_id, v.lineno) for v in issues] == [
+        ("exported-import-nonexport", "cell0", 2), ("mixed-imports", "cell4", 1)]
+    assert "sys" in issues[0].msg and "cell1" in issues[0].msg
+    assert "cell0:c:" in str(issues[0].view(lnhashs=True)) and "|" in str(issues[0].view(lnhashs=True))
+    assert "cell4:c-" in str(issues[0].view(after=1, summary=True)) or "cell1:c-" in str(issues[0].view(after=1, summary=True))
     nb.cells[2].metadata = {"nbdev": {"export": "true"}}
-    nb.cells[4].source = "import pathlib  # chkstyle: ignore\nprint(pathlib.Path('.'))\n"
+    nb.cells[4].source = "from contextlib import nullcontext  # chkstyle: ignore\nwith nullcontext(): pass\n"
     assert chkstyle.check_nb(nb, "t.ipynb") == []
     nb.cells[0].source += "import collections\n"
     assert _rules(chkstyle.check_nb(nb, "t.ipynb")) == {"unused-import"}
@@ -273,8 +286,11 @@ def test_notebook_narrative_tracks_lessons_in_document_order_not_cell_layout():
     cells = [*intro, exported, dict(cell_type="markdown", source="Prose alone"), extra,
         exported, *lesson, exported, extra]
     issues = _check_nb(cells)
-    runs = [v for v in issues if v[2] == rule]
-    assert [(v[0].split(":cell")[1], v[1]) for v in runs] == [("[cell4]", 2), ("[cell9]", 2)]
+    runs = issues.filter(lambda v: v.rule == rule)
+    assert [(v.cell_id, v.lineno) for v in runs] == [("cell2", 2), ("cell8", 2)]
+    assert "score 49 across 3 exported cells (cell2..cell5" in runs[0].msg and "score 25 across 2 exported cells (cell8..cell9" in runs[1].msg
+    assert runs[0].context_ids == ("cell4", "cell5") and "cell4:c-" in str(runs[0].view(summary=True))
+    assert "cell2:c:\n1: #| export" in str(runs[0].view())
     for gap in (["helper()\n"], [lesson[0], "import math\n"], [lesson[0], extra, lesson[1]]):
         assert rule in _rules(_check_nb([*intro, exported, *gap, extra]))
     setup = ["#| export\nimport math\n", "#| export\n", "#| hide\nhelper()\n", "# chkstyle: skip\nhelper()\n"]
@@ -293,11 +309,35 @@ def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_
     cells = [*intro, "#| export\ndef a(): pass\ndef b(): pass\ndef c(): pass\ndef d(): pass\n",
         "#| export\n" + "x = 1\n" * 51, dict(cell_type="markdown", source="Examples"),
         "y = 1\n" * 11, "y # explain\n", "y\n", "y + 1\n"]
-    assert _rules(_check_nb(cells)) == {
+    issues = _check_nb(cells)
+    assert _rules(issues) == {
         "too-many-defs", "long-exported-cell", "long-implementation-run", "long-example-cell", "comment-in-example", "example-run"}
+    grouped = str(issues.view(0))
+    assert grouped.count("cell1:c:") == 1 and "cell1]:2: [long-implementation-run]" in grouped and "cell1]:5: [too-many-defs]" in grouped
+    assert grouped.index("[long-implementation-run]") < grouped.index("[too-many-defs]") and "cell2:c-" in grouped
+    ex = [*intro, "#| exportd\ny\n", "show_doc(a)\n", "y\n", "show_doc(b)\n", "y\n", "y\n", "y\n"]
+    assert "example-run" not in _rules(_check_nb(ex)) and "example-run" in _rules(_check_nb([*ex, "y\n"]))
+    priv = "#| export\n" + "".join(f"def _h{i}(): return {i}\n" for i in range(4)) + "def pub(): return 1\n"
+    assert "too-many-defs" not in _rules(_check_nb([*intro, priv]))
+    over = _check_nb([*intro, priv + "def _extra(): return 0\n"]).filter(lambda v: v.rule == "too-many-defs")
+    assert len(over) == 1 and over[0].lineno == 7 and "weighted 3.5" in over[0].msg
+    assert "too-many-defs" in _rules(_check_nb([*intro, "#| export\n" + "def _a():\n    return 1\n" * 2 + "def __x__(): return 1\ndef __y__(): return 2\n"]))
     logical = [*intro, '#| export\ndef f():\n    """' + "- Documentation.\n" * 60 + '"""\n    return 1\n',
         dict(cell_type="markdown", source="A literal is one unit"), 'ask("""' + "line\n" * 15 + '""")\n']
     assert _check_nb(logical) == []
+    dc = _check_nb([*intro,
+        dict(cell_type="markdown", source="Show:"), "#| hide\nx = 1\n",
+        dict(cell_type="markdown", source="Next:"), "#| export\ndef f(): return 1\n",
+        dict(cell_type="markdown", source="Loose:"), dict(cell_type="markdown", source="Plain prose"),
+        dict(cell_type="markdown", source="## Sec"), dict(cell_type="markdown", source="Intro:"), "#| export\ndef g(): return 2\n",
+        dict(cell_type="markdown", source="Doc:", metadata={"nbdev": {"export": "true"}}), "#| export\ndef h(): return 3\n", "#| exportd\nh()\n",
+        dict(cell_type="markdown", source="Pic:"), dict(cell_type="markdown", source="![a](a.png)"),
+        dict(cell_type="markdown", source="Div\n:::"), dict(cell_type="markdown", source="Ok <!-- chkstyle: ignore -->:"),
+        dict(cell_type="markdown", source="Shown:"), "#| exports\nz = 1\n",
+        dict(cell_type="markdown", source="Tail:")])
+    dcs = dc.filter(lambda v: v.rule == "dangling-colon")
+    assert [(v.cell_id, v.context_ids) for v in dcs] == [("cell1", ("cell2",)), ("cell3", ("cell4",)), ("cell5", ("cell6",)), ("cell19", ())]
+    assert "hidden cell" in dcs[0].msg and "exported cell" in dcs[1].msg and "markdown cell" in dcs[2].msg and "end of notebook" in dcs[3].msg
     assert _check_nb(["y # explain\n"]) == []
     assert _rules(_check_nb(["y # explain\n"], "index.ipynb")) == {"comment-in-example"}
 
@@ -333,6 +373,24 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     out = capsys.readouterr().out
     assert "gen/t.py" in out and "pkg/_modidx.py" in out and "_proc/t.py" not in out and "ignored/t.py" not in out and "link.py" not in out
     assert "lhs-assignment-annotation" not in _rules(chkstyle.check_notebook(str(nb_path)))
+    other = _write(tmp_path, "other/m.py", "import os\na = 1; b = 2\n")
+    _write(tmp_path, "off/pyproject.toml", "[tool.chkstyle]\ndisabled = true\n")
+    _write(tmp_path, "off/x.py", "a = 1; b = 2\n")
+    capsys.readouterr()
+    assert chkstyle.main(["chkstyle", "--summary", "proj", "other", "off"]) == 1
+    out = capsys.readouterr().out
+    assert "By rule:" in out and "By path:" in out and "other" in out and "off" not in out
+    assert "unused-import" in out and "[risky-fix]" in out and "[safe-fix]" in out
+    capsys.readouterr()
+    assert chkstyle.main(["chkstyle", "--fix", "--summary", "other"]) == 1
+    assert other.read_text() == "import os\na = 1\nb = 2\n"
+    out = capsys.readouterr().out
+    assert "1 violation(s) in 1/1 file(s) (risky-fix: 1)" in out and "By file:" not in out
+    assert chkstyle.main(["chkstyle", "--context", "0", "other"]) == 1
+    assert "1: import os" in capsys.readouterr().out
+    capsys.readouterr()
+    assert chkstyle.main(["chkstyle", "--fix", "--fix-rule", "unused-import", "--summary", "other"]) == 0
+    assert "0 violations in 1 file(s)" in capsys.readouterr().out
 
 
 def test_hard_wrapped_docstrings_and_long_loops():
@@ -362,7 +420,7 @@ def test_hard_wrapped_docstrings_and_long_loops():
             line two."""  # keep
             return 3
         ''')
-    assert [v[1] for v in _check(src) if v[2] == "hard-wrapped-docstring"] == [1, 18, 22]
+    assert [v.lineno for v in _check(src) if v.rule == "hard-wrapped-docstring"] == [1, 18, 22]
     fixed = _fix(src)
     assert '"""Module line one line two.\n\na|b\n-|-\n1|2\n"""' in fixed
     assert _run(fixed)["wrapped"].__doc__ == r"Return \n path from x." and "\"\"\"Return" not in fixed
@@ -372,7 +430,7 @@ def test_hard_wrapped_docstrings_and_long_loops():
     assert "long-loop" not in _rules(_check(f"x = 0\nfor i in range(2):\n{body20}\n"))
     body21 = "\n".join(f"    x += {i}" for i in range(21))
     long_src = f"x = 0\nfor i in range(2):\n{body21}\nwhile x < 0:  # chkstyle: ignore\n{body21}\n"
-    assert [v[1] for v in _check(long_src) if v[2] == "long-loop"] == [2]
+    assert [v.lineno for v in _check(long_src) if v.rule == "long-loop"] == [2]
     assert _fix(long_src, ("long-loop",)) == long_src
 
 
@@ -395,7 +453,7 @@ def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
         keep_arg = test_eq(to_xml(Morph('#status', P('ok'))), to_xml(HxPartial(P('ok'), hx_target='#status', hx_swap='innerMorph')))
         commented = Card(H2('Title'), P('Some longer text inside a commented card builder line'), Btn('Save'))  # keep
         ''')
-    assert [v[1] for v in _check(src) if v[2] == "nested-builder-call"] == [1, 2, 3, 6, 7, 16]
+    assert [v.lineno for v in _check(src) if v.rule == "nested-builder-call"] == [1, 2, 3, 6, 7, 16]
     fixed = _fix(src)
     assert _source('''
         page = Card(
@@ -423,6 +481,6 @@ def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
         short = Card(H2('Hi'), P('Yo'))
         ''') in fixed
     assert "commented = Card(H2('Title'), P('Some longer text inside a commented card builder line'), Btn('Save'))  # keep\n" in fixed
-    assert [v[2] for v in _check(fixed)] == ["nested-builder-call"]
+    assert [v.rule for v in _check(fixed)] == ["nested-builder-call"]
     assert "single-statement-body" not in _rules(_check(
         "def view(signin):\n    return Form(Field('Email', Input(type='email', name='email')), Btn('Sign in', type='submit'), hx_post=signin, stack=True)\n"))
