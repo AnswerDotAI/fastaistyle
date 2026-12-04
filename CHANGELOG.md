@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## 0.0.24
+
+### New Features
+
+- Skip non-Python notebooks, respect _all_ exports, fix generic/bracket/suite rules ([#41](https://github.com/AnswerDotAI/fastaistyle/issues/41))
+- Add Issues API, --summary/--context CLI, safe vs risky fixers, dangling-colon rule, notebook rule refinements, and pyskills entrypoint ([#40](https://github.com/AnswerDotAI/fastaistyle/issues/40))
+
+
 ## 0.0.23
 
 ### New Features
