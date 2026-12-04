@@ -295,6 +295,7 @@ def test_notebook_narrative_tracks_lessons_in_document_order_not_cell_layout():
         assert rule in _rules(_check_nb([*intro, exported, *gap, extra]))
     setup = ["#| export\nimport math\n", "#| export\n", "#| hide\nhelper()\n", "# chkstyle: skip\nhelper()\n"]
     assert rule not in _rules(_check_nb([*intro, exported, lesson[0], *setup, lesson[1], exported]))
+    assert _rules(_check_nb([*intro, "#| export\n# chkstyle: ignore\n" + "x = 1\n" * 24 + "y: int = 2\n"])) == {"lhs-assignment-annotation"}
 
 
 def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_notebooks():

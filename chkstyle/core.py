@@ -1347,8 +1347,8 @@ def _cell_comment_lineno(tokens: list, tree) -> int | None:
     return None
 
 def _first_code_lineno(cell: dict) -> int:
-    "1-based first non-blank, non-directive line of a cell."
-    return next(i for i, l in enumerate(cell["orig_lines"], 1) if l.strip() and not l.lstrip().startswith("#|"))
+    "1-based first non-blank, non-comment code line of a cell."
+    return next((i for i, l in enumerate(cell["orig_lines"], 1) if l.strip() and not l.lstrip().startswith("#")), 1)
 
 def _narr_issue(cell: dict, lineno: int, rule: str, msg: str, hint: str, issues: list[Issue], nb, context_ids: tuple[str, ...] = ()):
     if lineno in _suppressed_lines(cell["orig_lines"], cell["comments"] or None): return
