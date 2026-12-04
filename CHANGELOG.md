@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.25
+
+### New Features
+
+- Add cognitive-complexity and py312-string rules, nb-narrative-skip, and safer layout auto-fixes ([#42](https://github.com/AnswerDotAI/fastaistyle/pull/42)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.24
 
 ### New Features
