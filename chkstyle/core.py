@@ -14,10 +14,10 @@ import ast, functools, inspect, io, keyword, math, os, re, sys, tokenize, warnin
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from fastcore.basics import PrettyString
+from fastcore.basics import PrettyString, merge_ranges
 from fastcore.foundation import L
 from fastcore.meta import delegates
-from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, prev_line, read_nb, write_nb
+from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, is_export_call, nb_lang, prev_line, read_nb, write_nb
 from fastcore.tools import view_lines
 from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
 from fastcore.xdg import xdg_config_home
@@ -118,7 +118,7 @@ class Issue:
 class Issues(L):
     "Collection of `Issue` objects with compact preview display, `.summary()`, and `.view()`."
     def __init__(self, items=(), *, file_roots: dict[str, str] | None = None, multi_root: bool = False, maxlen: int = 180):
-        super().__init__(list(items), use_list=True)
+        super().__init__(list(items or ()), use_list=True)
         self.file_roots, self.multi_root, self.maxlen = file_roots, multi_root, maxlen
 
     def _new(self, items, *args, **kwargs): return type(self)(items, file_roots=self.file_roots, multi_root=self.multi_root, maxlen=self.maxlen)
@@ -344,7 +344,8 @@ def _token_line_infos(source: str, tokens: list | None = None) -> dict:
     skip = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER}
     for tok in (_tokenize(source) if tokens is None else tokens):
         row = tok.start[0]
-        info = infos.setdefault(row, {"stack": tuple(stack), "tokens": []})
+        info = infos.setdefault(row, {"stack": tuple(stack), "tokens": [], "newline": False})
+        if tok.type == tokenize.NEWLINE: info["newline"] = True
         if tok.type in skip: continue
         info["tokens"].append(tok)
         if tok.type == tokenize.OP and tok.string in "([{": stack.append(row)
@@ -360,7 +361,16 @@ def _all_args(args) -> list:
     "All arg nodes of a function, including vararg/kwarg."
     return args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg]
 
-def _unused_import_items(tree, path: str) -> list[tuple]:
+def _is_all_assign(node, name: str) -> bool:
+    return (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+        or isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == name)
+
+def _all_exports(tree) -> set[str]:
+    "String names exported via top-level `_all_` assignments (fastship notebook convention)."
+    return {e.value for node in tree.body if _is_all_assign(node, "_all_") and isinstance(node.value, (ast.List, ast.Tuple))
+        for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+
+def _unused_import_items(tree, path: str, extra_exports: set[str] | None = None) -> list[tuple]:
     "Return unused import `(node, names, kind)` tuples, excluding package `__init__.py`."
     if os.path.basename(path) == "__init__.py": return []
     by_node = {}
@@ -368,7 +378,7 @@ def _unused_import_items(tree, path: str) -> list[tuple]:
         if isinstance(scope, ClassScope): continue
         kind = "module" if isinstance(scope, ModuleScope) else "function"
         ab = scope.get("__all__")
-        keep = set(ab.names) if isinstance(ab, ExportBinding) else set()
+        keep = (set(ab.names) if isinstance(ab, ExportBinding) else set()) | (extra_exports if extra_exports and kind == "module" else set())
         for v in scope.values():
             if isinstance(v, Importation) and not isinstance(v, StarImportation) and not v.used and v.name not in keep:
                 by_node.setdefault(v.source, [v.source, [], kind])[1].append(v.name)
@@ -393,18 +403,10 @@ def _combined_import_len(nodes: list, lines: list[str]) -> int:
 
 def _line_len_without_spans(line: str, spans: list[tuple]) -> int:
     "Length after removing span ranges from a line."
-    if not spans: return len(line)
-    merged = []
-    for start, end in sorted(spans):
-        start, end = max(0, min(start, len(line))), max(0, min(end, len(line)))
-        if start > end: start, end = end, start
-        if not merged or start > merged[-1][1]: merged.append([start, end])
-        else: merged[-1][1] = max(merged[-1][1], end)
-    removed = sum(end - start for start, end in merged)
-    return len(line) - removed
+    return len(line) - sum(b - a for a, b in merge_ranges(spans, 0, len(line)))
 
 def _should_skip_file(lines: list[str]) -> bool: return any(_has_pragma(line, "chkstyle: skip") for line in lines[:5])
-def _skip_cell(source: str, lines: list[str]) -> bool: return _should_skip_file(lines) or "nbdev_export()" in source or "ship_export()" in source
+def _skip_cell(source: str, lines: list[str]) -> bool: return _should_skip_file(lines) or is_export_call(source)
 
 def _line_has_pragma(line: str, lineno: int, pragma: str, comments: dict[int, str] | None) -> bool:
     return (pragma in comments.get(lineno, "")) if comments is not None else _has_pragma(line, pragma)
@@ -492,9 +494,7 @@ def _all_assign_lines(tree):
     "Line ranges of __all__ assignments (auto-generated by fastship)."
     lines = set()
     for node in ast.iter_child_nodes(tree):
-        is_all = (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-            or isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__")
-        if is_all: lines.update(range(node.lineno, node.end_lineno + 1))
+        if _is_all_assign(node, "__all__"): lines.update(range(node.lineno, node.end_lineno + 1))
     return lines
 
 def _source_ctx(source: str, path: str) -> tuple[_SourceCtx | None, list[Issue]]:
@@ -580,15 +580,26 @@ def _dict_fix_src(node, source: str, indent: int) -> str | None:
     if indent + len(res) <= COMBINE_WIDTH: return res
     return _resplit(res, node.col_offset, indent)
 
+_UNBARE_TYPING = {"Annotated", "ClassVar", "Concatenate", "Final", "Literal", "NotRequired",
+    "Optional", "ReadOnly", "Required", "TypeGuard", "TypeIs", "Union", "Unpack"}
+
 def _simplify_annotation(node, depth: int = 0):
-    "Remove nested generic levels beyond depth 1."
+    "Remove nested generic levels beyond depth 1, returning `None` if stripping would produce an invalid bare typing form."
     if isinstance(node, ast.Subscript):
-        if depth >= 1: return _simplify_annotation(node.value, depth)
-        return ast.copy_location(ast.Subscript(value=_simplify_annotation(node.value, depth),
-            slice=_simplify_annotation(node.slice, depth + 1), ctx=ast.Load()), node)
+        if depth >= 1:
+            if (getattr(node.value, "id", None) or getattr(node.value, "attr", None)) in _UNBARE_TYPING: return None
+            return _simplify_annotation(node.value, depth)
+        val, slc = _simplify_annotation(node.value, depth), _simplify_annotation(node.slice, depth + 1)
+        if val is None or slc is None: return None
+        return ast.copy_location(ast.Subscript(value=val, slice=slc, ctx=ast.Load()), node)
     if isinstance(node, ast.Tuple):
         elts = [_simplify_annotation(elt, depth) for elt in node.elts]
+        if any(e is None for e in elts): return None
         return ast.copy_location(ast.Tuple(elts=elts, ctx=ast.Load()), node)
+    if isinstance(node, ast.BinOp):
+        left, right = _simplify_annotation(node.left, depth), _simplify_annotation(node.right, depth)
+        if left is None or right is None: return None
+        return ast.copy_location(ast.BinOp(left=left, op=node.op, right=right), node)
     return node
 
 def _single_docstring_issue(ctx: _SourceCtx, stmt) -> Issue | None:
@@ -845,7 +856,8 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[
     depth = _max_subscript_depth(node)
     if depth >= 2:
         msg = _with_hint(f"nested generics depth {depth}", "simplify or alias nested parts; less precise is fine if still correct")
-        edit = _node_edit(ctx, node, ast.unparse(_simplify_annotation(node)))
+        simp = _simplify_annotation(node)
+        edit = None if simp is None or _max_subscript_depth(simp) >= 2 else _node_edit(ctx, node, ast.unparse(simp))
         _append_issue(issues, _new_issue(ctx, "nested-generics", getattr(node, "lineno", 1), msg, _node_lines(ctx.source, ctx.lines, node), edit))
     return issues
 
@@ -967,20 +979,19 @@ def _split_string_issues(ctx: _SourceCtx) -> tuple[list[Issue], list[tuple[int, 
 
 def _is_standalone_closer(ctx: _SourceCtx, lineno: int, info: dict) -> bool:
     toks = info["tokens"]
-    if len(toks) != 1 or not info["stack"]: return False
-    tok = toks[0]
-    return tok.type == tokenize.OP and tok.string in ")]}" and not _span_has_comment(ctx, lineno) and ctx.lines[lineno - 1].strip() == tok.string
+    if not toks or not info["stack"] or _span_has_comment(ctx, lineno): return False
+    return all(t.type == tokenize.OP and t.string in ")]}" for t in toks) and ctx.lines[lineno - 1].strip() == "".join(t.string for t in toks)
 
 def _standalone_closer_issues(ctx: _SourceCtx) -> list[Issue]:
     "Issues for closing brackets on their own line."
     issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
         if not _is_standalone_closer(ctx, lineno, info): continue
-        tok = info["tokens"][0]
+        closers = "".join(t.string for t in info["tokens"])
         start,end = _line_span(ctx.source_lines, ctx.offsets, lineno - 1, lineno)
         prev = _line_body(ctx.source_lines[lineno - 2]).rstrip()
-        if prev.endswith(",") and _closer_drops_comma(ctx, info["stack"][-1], tok.string): prev = prev[:-1]
-        joined = f"{prev}{tok.string}{_line_ending(ctx.source_lines[lineno - 1])}"
+        if prev.endswith(",") and _closer_drops_comma(ctx, info["stack"][-1], closers[0]): prev = prev[:-1]
+        joined = f"{prev}{closers}{_line_ending(ctx.source_lines[lineno - 1])}"
         edit = None if _span_has_comment(ctx, lineno - 1) else (start, end, joined)
         msg = _with_hint("closing bracket on its own line", "move `)`, `]`, or `}` to the end of the previous content line")
         _append_issue(issues, _new_issue(ctx, "closing-bracket", lineno, msg, [ctx.lines[lineno - 1]], edit))
@@ -1067,6 +1078,8 @@ def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite, skip_lines=()) 
     if parent_kind in ("else", "finally"): header_lineno = _find_suite_header(ctx.lines, stmt.lineno, header_lineno, parent_kind)
     if stmt.lineno <= header_lineno: return None
     if _span_has_comment(ctx, header_lineno, stmt.lineno): return None
+    info = ctx.line_infos.get(header_lineno)
+    if not info or not info["newline"] or not info["tokens"] or info["tokens"][-1].string != ":": return None
     total_len = _suite_len(ctx.lines, header_lineno, stmt.lineno)
     if total_len is None or total_len > COMBINE_WIDTH: return None
     header_line, body_line = ctx.lines[header_lineno - 1], ctx.lines[stmt.lineno - 1]
@@ -1306,7 +1319,7 @@ def _check_notebook_unused_imports(cells: list[dict], path: str, nb, issues: lis
                 if isinstance(s, ModuleScope) for v in s.values() if isinstance(v, Importation) and v.used}
     move_hint = "move imports used only in non-exported cells into a non-exported imports cell"
     if target_cell_id: move_hint = f"move imports used only in non-exported cells to cell {target_cell_id}"
-    for node,unused,kind in _unused_import_items(export_tree, path):
+    for node,unused,kind in _unused_import_items(export_tree, path, _all_exports(export_tree)):
         if node.lineno in suppressed: continue
         cell, lineno, node_src = _notebook_node_location(node, line_map)
         moved = [name for name in unused if kind == "module" and (node.lineno, name) in used_in_all]
@@ -1485,6 +1498,7 @@ def check_nb(
     path: str = "notebook.ipynb", # Label used in diagnostics
 ) -> Issues:                      # `Issues` collection of `Issue` objects
     "Check an in-memory Jupyter notebook for code style, import, and fastship narrative violations."
+    if (nb_lang(nb) or "python").lower() != "python": return Issues()
     cells, narr_cells, has_exp = _notebook_cells(nb, path)
     issues = [issue for cell in cells if not cell["skip"]
         for issue in _cell_issues(cell["original"], path, masked=cell["lines"], cell_id=cell["id"], nb=nb)]
@@ -1505,6 +1519,7 @@ def fix_nb(
     path: str = "notebook.ipynb",  # Label used in diagnostics
 ) -> bool:                         # `True` when any cell changed
     "Fix an in-memory Jupyter notebook's code cells in place."
+    if (nb_lang(nb) or "python").lower() != "python": return False
     changed = False
     for cell in nb.cells:
         if cell.cell_type != "code" or _skip_cell(cell.source, cell.source.splitlines()): continue

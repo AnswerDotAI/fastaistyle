@@ -120,7 +120,7 @@ The checker prints violations with file paths, line numbers, the offending code,
 
 ### Jupyter Notebook Support
 
-`chkstyle` automatically checks `.ipynb` files alongside `.py` files. For notebooks, violations show the cell ID and line number within the cell:
+`chkstyle` automatically checks Python `.ipynb` files alongside `.py` files (notebooks with non-Python kernels such as BPL or APL are skipped). For notebooks, violations show the cell ID and line number within the cell:
 
 ```
 # notebook.ipynb:cell[abc123]:3: lhs assignment annotation
@@ -249,7 +249,7 @@ import os
 print(os.getcwd())
 ```
 
-Imports named in a simple static `__all__` count as used. Package `__init__.py` files are exempt from this rule so re-export modules stay quiet.
+Imports named in a simple static `__all__` (or `_all_` in exported notebook cells) count as used. Package `__init__.py` files are exempt from this rule so re-export modules stay quiet.
 
 For notebooks, `unused import` is checked across `#| export` / `#| exports` / `#| exporti` cells as one exported module. If an exported-cell import is only referenced from non-exported cells, `chkstyle` asks you to move it into a non-exported imports cell, recommending the first non-exported cell that already has imports when it can find one. That move-this-import case is reported as `exported-import-nonexport`.
 

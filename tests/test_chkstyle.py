@@ -73,11 +73,15 @@ def test_source_rewrite_preserves_results_and_reaches_a_stable_clean_source():
     before, after = _run(src), _run(fixed)
     for xs in ([], [1, 2, 3]): assert before["summarize"](xs) == after["summarize"](xs)
     assert "def summarize(xs: list[list]):" in fixed and "\n    )->int:\n" in fixed and "→ next" in fixed
+    nested = "f(\n    g(\n        1,\n    ),\n)\n"
+    fixed_cb = _fix(nested, chkstyle.SAFE_FIX_RULES)
+    assert fixed_cb == "f(\n    g(\n        1))\n" and not ({"closing-bracket", "continuation-indent"} & _rules(_check(fixed_cb)))
 
 
 def test_source_rewrite_protects_field_contracts_comments_and_literal_contents():
     src = _source('''
         from dataclasses import dataclass
+        from typing import Optional, Union
 
         @dataclass
         class Item:
@@ -93,6 +97,7 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
             value: int,  # The value to preserve
         ):
             return value
+        def pick(value: Optional[Union[int, str]]) -> int: return 1
         if col:  # Keep this explanation with the branch
             answer = choose(1)
         costs = dict(
@@ -102,7 +107,7 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
         duplicate_keys = {"a": 1, "a": 2, "b": 3}
         ''')
     issues = _check(src)
-    assert _rules(issues) == {"lhs-assignment-annotation", "closing-bracket"}
+    assert _rules(issues) == {"lhs-assignment-annotation", "closing-bracket", "nested-generics"}
     assert all(i.category == "manual" for i in issues) and "[manual]" in str(issues.summary())
     assert "[safe-fix: 1, manual: 1]" in str(_check("a = 1; b = 2\ntry: a = 1; b = 2\nexcept Exception: pass\n").summary())
     fixed = _fix(src)
@@ -110,6 +115,7 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
     ns = _run(fixed)
     assert ns["Item"](3).kind == "constant" and ns["answer"] == 1
     assert ns["text"] == "\n    SELECT id\n            FROM t"
+    assert _rules(_check("for k, v in {\n    'a': 1,\n}.items(): keep(k)\ndef f(\n    a: int,\n) -> int:\n    return a\n")) & {"single-statement-body"} == set()
 
 
 def test_split_string_literal_reports_uncommented_multiline_strings_without_autofixing():
@@ -248,6 +254,9 @@ def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_loc
     before = [c.source for c in nb.cells]
     assert not chkstyle.fix_nb(nb, {"all"}, "t.ipynb") and [c.source for c in nb.cells] == before
     assert _rules(chkstyle.check_source("x = load(); x\n", "t.py")) == {"semicolon"}
+    assert _rules(chkstyle.check_nb(_nb(["s = 'ship_export()'; y = 1", "def ship_export():\n    return 1"]), "t.ipynb")) == {"semicolon", "single-statement-body"}
+    bpl_nb = new_nb([mk_cell('+/÷≢ 1 2 3')], meta={'kernelspec': {'language': 'bpl'}})
+    assert chkstyle.check_nb(bpl_nb, "bpl.ipynb") == [] and not chkstyle.fix_nb(bpl_nb, {"all"}, "bpl.ipynb")
 
 
 def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cells():
@@ -267,6 +276,8 @@ def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cel
     assert chkstyle.check_nb(nb, "t.ipynb") == []
     nb.cells[0].source += "import collections\n"
     assert _rules(chkstyle.check_nb(nb, "t.ipynb")) == {"unused-import"}
+    nb.cells.append(mk_cell("#| export\n_all_ = ['collections']\n", id="cell8"))
+    assert chkstyle.check_nb(nb, "t.ipynb") == []
 
 
 @pytest.mark.xfail(raises=AssertionError, strict=True, reason="A skipped unparsable cell poisons valid-cell import analysis.")
