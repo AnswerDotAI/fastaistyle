@@ -98,7 +98,7 @@ chkstyle --summary repo1 repo2
 chkstyle --context 1 path/to/notebook.ipynb
 ```
 
-Fix safe mechanical violations in place (risky fixers `continuation-indent`, `inefficient-multiline-expression`, and `unused-import` require explicit `--fix-rule` or config `fix` opt-in):
+Fix safe mechanical violations in place (the risky fixer `unused-import` requires explicit `--fix-rule` or config `fix` opt-in):
 ```bash
 chkstyle --fix path/to/code
 chkstyle --fix --fix-rule dict-literal --fix-rule single-statement-body path/to/code
@@ -144,11 +144,12 @@ skip-path-re = "test|migrations|vendor|src/gen"
 ignore = ["line-too-long"]
 fix = ["dict-literal", "single-statement-body"]
 nb-narrative = false  # disable the notebook narrative rules
+nb-narrative-skip = ["ship/ui", "17_landing.ipynb"]  # skip narrative rules on matching notebooks only
 ```
 
 Command-line skip arguments override config values. `--ignore` adds rule IDs to configured ignores; `--fix-rule` selects the fixer rules for that run when provided. Rule ids are shown in each section header below, and `--show-rule` includes them in violation output.
 
-Settings shared by all your projects go in `$XDG_CONFIG_HOME/chkstyle/config.toml` (`~/.config/chkstyle/config.toml` by default), with the same keys at top level. A project's `[tool.chkstyle]` adds to it: `skip_paths`, `ignore` and `fix` lists are concatenated, `skip-path-re` patterns are joined so either matches, and other keys take the project's value.
+Settings shared by all your projects go in `$XDG_CONFIG_HOME/chkstyle/config.toml` (`~/.config/chkstyle/config.toml` by default), with the same keys at top level. A project's `[tool.chkstyle]` adds to it: `skip_paths`, `ignore`, `fix`, and `nb-narrative-skip` lists are concatenated, `skip-path-re` patterns are joined so either matches, and other keys take the project's value.
 
 ```toml
 skip_paths = ["_docs", "_proc", "_modidx.py", "node_modules"]
@@ -249,7 +250,7 @@ import os
 print(os.getcwd())
 ```
 
-Imports named in a simple static `__all__` (or `_all_` in exported notebook cells) count as used. Package `__init__.py` files are exempt from this rule so re-export modules stay quiet.
+Imports named in a simple static `__all__` (or `_all_` in exported notebook cells) count as used. Package `__init__.py` files and pure import-only barrel `.py` modules are exempt from this rule so re-export modules stay quiet.
 
 For notebooks, `unused import` is checked across `#| export` / `#| exports` / `#| exporti` cells as one exported module. If an exported-cell import is only referenced from non-exported cells, `chkstyle` asks you to move it into a non-exported imports cell, recommending the first non-exported cell that already has imports when it can find one. That move-this-import case is reported as `exported-import-nonexport`.
 
@@ -267,7 +268,7 @@ import some_module
 some_module.something()
 ```
 
-Only top-level statements count, so `try: import foo` blocks and imports inside function definitions are fine. Cells with `#| export`, `#| exports`, `#| exporti`, `#| exec_doc`, or `#| eval: false` directives are exempt.
+Only notebooks with `#| default_exp`, exported cells, or `show_doc(...)` calls are checked, and notebooks with `skip_showdoc: true` frontmatter are skipped. Only top-level statements count, so `try: import foo` blocks and imports inside function definitions are fine. Cells with `#| export`, `#| exports`, `#| exporti`, `#| exec_doc`, or `#| eval: false` directives are exempt.
 
 ### `closing bracket on its own line` (`closing-bracket`)
 Don't leave a bare closing `)`, `]`, or `}` on a line by itself.
@@ -307,7 +308,7 @@ Wrap at a natural boundary: argument lists, binary operators, or strings. 160 is
 Don't use `;` to combine statements. Use separate lines. In notebook cells, a two-statement line ending in a non-call display expression (such as `im = load(); im`) is exempt.
 
 ### `inefficient multiline expression` (`inefficient-multiline-expression`)
-If the content would fit in fewer lines, condense it. The same check applies to `def`/`class` headers (`inefficient-multiline-signature`) and to type annotations (`inefficient-multiline-annotation`, where extracting a named alias also helps).
+If the content would fit in fewer lines, condense it. Column-aligned lookup tables (`3+` rows) and formatted multiline builder calls or component sequences are exempt. The same check applies to `def`/`class` headers (`inefficient-multiline-signature`) and to type annotations (`inefficient-multiline-annotation`, where extracting a named alias also helps).
 
 ```python
 # Bad
@@ -322,7 +323,7 @@ result = call(a, b, c)
 ```
 
 ### `nested builder call >100 chars on one line` (`nested-builder-call`)
-Break long single-line `PascalCase` calls (including chained attribute-first calls such as `Form(hx_post=save)(...)`) that take a positional `PascalCase` call argument onto multiple lines: keep calls within 100 characters on one line, indent each positional child 4 spaces, group trailing keyword attributes on the final line (wrapping only if they exceed 100 characters), and attach closing parentheses directly to the last line. Formatted multiline builder calls are exempt from `inefficient-multiline-expression`.
+Break long single-line `PascalCase` container calls (with two or more `PascalCase` positional children or a nested builder child, including chained attribute-first calls such as `Form(hx_post=save)(...)`) onto multiple lines: keep calls within 100 characters on one line, keep a short constant first positional argument on the opener line, indent remaining positional children 4 spaces, group trailing keyword attributes on the final line (wrapping only if they exceed 100 characters), and attach closing parentheses directly to the last line. Formatted multiline builder calls and one-item-per-line lists or tuples of builder calls over 100 characters are exempt from `inefficient-multiline-expression`.
 
 ```python
 # Bad
@@ -350,6 +351,20 @@ msg = (
 msg = "Large code write in clikernel exec. Check for bloat and duplication."
 ```
 
+### `Python 3.12+ string syntax` (`py312-string`)
+Avoid Python 3.12+ PEP 701 f-string expressions (reusing the outer quote delimiter, backslashes, comments, or newlines inside a single-quoted f-string expression) and Python 3.14+ t-strings in projects supporting Python <3.12. This rule is check-only and is automatically skipped when `[project].requires-python` in `pyproject.toml` is `>=3.12`.
+
+```python
+# Bad
+msg = f"{d["a"]}"
+joined = f"{'\n'.join(items)}"
+
+# Good
+msg = f"{d['a']}"
+nl = "\n"
+joined = f"{nl.join(items)}"
+```
+
 ### `lhs assignment annotation` (`lhs-assignment-annotation`)
 Avoid `x: int = 1` and bare `x: int` annotations in normal code. Put type hints on function parameters and return values instead. Dataclass and BaseModel fields are exempt, since their annotations are part of the class contract. Auto-fixing only rewrites value-bearing assignments like `x: int = 1`.
 
@@ -363,7 +378,7 @@ def process(x: int, name: str) -> Result: ...
 ```
 
 ### `nested generics depth >= 2` (`nested-generics`)
-Keep parameter annotations simple. Deep nesting makes them hard to read.
+Keep parameter and return annotations simple. Deep nesting makes them hard to read.
 
 ```python
 # Bad
@@ -386,6 +401,9 @@ for item in items:
 for item in items:
     out.append(format_item(item))
 ```
+
+### `cognitive-complexity`
+Reports functions scoring above 25 with [cognitive-complexity](https://pypi.org/project/cognitive-complexity/). Nested branches cost more than sequential guards. Nested functions get their own scores and can also contribute to the enclosing function's score. This rule has no auto-fix. Use `--ignore cognitive-complexity` to omit it.
 
 ### Notebook narrative rules
 
