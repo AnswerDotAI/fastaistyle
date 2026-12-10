@@ -362,19 +362,6 @@ def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_
     logical = [*intro, '#| export\ndef f():\n    """' + "- Documentation.\n" * 60 + '"""\n    return 1\n',
         dict(cell_type="markdown", source="A literal is one unit"), 'ask("""' + "line\n" * 15 + '""")\n']
     assert _check_nb(logical) == []
-    dc = _check_nb([*intro,
-        dict(cell_type="markdown", source="Show:"), "#| hide\nx = 1\n",
-        dict(cell_type="markdown", source="Next:"), "#| export\ndef f(): return 1\n",
-        dict(cell_type="markdown", source="Loose:"), dict(cell_type="markdown", source="Plain prose"),
-        dict(cell_type="markdown", source="## Sec"), dict(cell_type="markdown", source="Intro:"), "#| export\ndef g(): return 2\n",
-        dict(cell_type="markdown", source="Doc:", metadata={"nbdev": {"export": "true"}}), "#| export\ndef h(): return 3\n", "#| exportd\nh()\n",
-        dict(cell_type="markdown", source="Pic:"), dict(cell_type="markdown", source="![a](a.png)"),
-        dict(cell_type="markdown", source="Div\n:::"), dict(cell_type="markdown", source="Ok <!-- chkstyle: ignore -->:"),
-        dict(cell_type="markdown", source="Shown:"), "#| exports\nz = 1\n",
-        dict(cell_type="markdown", source="Tail:")])
-    dcs = dc.filter(lambda v: v.rule == "dangling-colon")
-    assert [(v.cell_id, v.context_ids) for v in dcs] == [("cell1", ("cell2",)), ("cell3", ("cell4",)), ("cell5", ("cell6",)), ("cell19", ())]
-    assert "hidden cell" in dcs[0].msg and "exported cell" in dcs[1].msg and "markdown cell" in dcs[2].msg and "end of notebook" in dcs[3].msg
     assert _check_nb(["y # explain\n"]) == []
     assert _rules(_check_nb(["y # explain\n"], "index.ipynb")) == {"comment-in-example"}
 
@@ -581,6 +568,10 @@ def test_py312_string_rule():
         'a = f"{d[\'a\']}"\n', 'b = f"""{d["a"]}"""\n', 'c = f"""hello\n{x}\nworld"""\n', 'e = f"""{\n x\n}"""\n',
         'g = f"{ {1: 2} }"\n', 'h = f"{x:10s}"\n', 'i = f"{1:\\n>3}"\n', 'j = f"{f\'{x:10s}\'}"\n', 'k = f"{d["a"]}"  # chkstyle: ignore\n']
     for src in ok: assert "py312-string" not in _rules(_check(src)), src
+    nested = '''msg = f"""{labels[f'{value:{width}}'] +
+    row["""suffix"""]:{width}}"""'''
+    issue, = [i for i in _check(nested) if i.rule == "py312-string"]
+    assert issue.lineno == 1 and "quote reuse in f-string expression" in issue.msg
 
 
 

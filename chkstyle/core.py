@@ -45,7 +45,7 @@ _FSTART, _FEND, _TSTART, _TEND = (getattr(tokenize, n, None) for n in ("FSTRING_
 _FSTARTS, _FENDS = {t for t in (_FSTART, _TSTART) if t}, {t for t in (_FEND, _TEND) if t}
 STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_END", "TSTRING_MIDDLE", "TSTRING_END") if hasattr(tokenize, n)}
 _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | _FSTARTS | STRING_PART_TYPES
-NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run dangling-colon".split())
+NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN, MAX_LOOP_LINES = 24, 3, 20
 MAX_COGNITIVE_COMPLEXITY = 25
@@ -1091,21 +1091,39 @@ def _fstr_seg_reason(seg: str, fqs: list[str]) -> str | None:
     if "\n" in seg and any(len(q) == 1 for q in fqs): return "newline in single-quoted f-string expression"
     return None
 
-def _step_fstr_expr(tok, cur: list, exprs: list, quotes: list[str], ctx: _SourceCtx, add):
-    tt, ts, srow = tok.type, tok.string, tok.start[0]
-    if tt == tokenize.COMMENT and any(quotes): add(srow, "comment in f-string expression")
-    if tt != tokenize.OP: return
-    if ts in "{([": cur[0] += 1
-    elif ts in ")]}": cur[0] -= 1
-    elif ts == ":" and cur[0] == 1: cur[0] = 0
-    if cur[0] != 0: return
-    if reason := _fstr_seg_reason(ctx.source[cur[3]:ctx.offsets[srow - 1] + tok.start[1]], [q for q in quotes if q]): add(cur[2], reason)
-    if ts in ")]}": exprs.pop()
+@dataclass
+class _ReplacementField:
+    lineno: int
+    start: int             # Source offset immediately after the opening brace
+    depth: int | None = 1  # Includes the opening brace; None in the format specifier
+
+@dataclass
+class _FString:
+    quote: str         # Empty for a t-string, which doesn't restrict quotes
+    fields: list[_ReplacementField] = field(default_factory=list)
+
+    @property
+    def expression(self):
+        if self.fields and self.fields[-1].depth is not None: return self.fields[-1]
+
+    def consume_op(self, tok, offsets):
+        "Update the current field and return it if this operator ends its expression."
+        op = tok.string
+        if expr := self.expression:
+            if op in "{([": expr.depth += 1
+            elif op in ")]}":
+                expr.depth -= 1
+                if expr.depth == 0: return self.fields.pop()
+            elif op == ":" and expr.depth == 1:
+                expr.depth = None
+                return expr
+        elif op == "{": self.fields.append(_ReplacementField(tok.start[0], offsets[tok.end[0] - 1] + tok.end[1]))
+        elif op == "}" and self.fields: self.fields.pop()
 
 def _py312_string_issues(ctx: _SourceCtx) -> list[Issue]:
     "Flag Python 3.12+ (PEP 701) f-string expressions and Python 3.14+ t-strings."
     if not _FSTART: return []
-    issues, quotes, exprs, seen = [], [], [], set()
+    issues, strings, seen = [], [], set()
     def add(lineno, reason):
         if lineno in seen: return
         seen.add(lineno)
@@ -1115,13 +1133,13 @@ def _py312_string_issues(ctx: _SourceCtx) -> list[Issue]:
         tt, ts, srow = tok.type, tok.string, tok.start[0]
         if tt in _FSTARTS:
             if tt == _TSTART: add(srow, "t-string requires Python 3.14+")
-            quotes.append("" if tt == _TSTART else ts.lstrip("rRuUbBfF"))
-        elif tt in _FENDS: quotes.pop()
-        elif not quotes: continue
-        elif (cur := exprs[-1] if exprs and exprs[-1][1] == len(quotes) else None) and cur[0] > 0:
-            _step_fstr_expr(tok, cur, exprs, quotes, ctx, add)
-        elif tt == tokenize.OP and ts == "{": exprs.append([1, len(quotes), srow, ctx.offsets[tok.end[0] - 1] + tok.end[1]])
-        elif cur and cur[0] == 0 and tt == tokenize.OP and ts == "}": exprs.pop()
+            strings.append(_FString("" if tt == _TSTART else ts.lstrip("rRuUbBfF")))
+        elif tt in _FENDS: strings.pop()
+        elif not strings: continue
+        elif tt == tokenize.COMMENT and strings[-1].expression and any(s.quote for s in strings): add(srow, "comment in f-string expression")
+        elif tt == tokenize.OP and (expr := strings[-1].consume_op(tok, ctx.offsets)):
+            seg = ctx.source[expr.start:ctx.offsets[srow - 1] + tok.start[1]]
+            if reason := _fstr_seg_reason(seg, [s.quote for s in strings if s.quote]): add(expr.lineno, reason)
     return issues
 
 def _is_standalone_closer(ctx: _SourceCtx, lineno: int, info: dict) -> bool:
@@ -1429,7 +1447,7 @@ def _code_cell(cell, path):
     eval_false = d.get("eval", "").lower() == "false"
     entry.update(typ="code", id=cell.get("id", "unknown"),
         n=sum(t.type == tokenize.NEWLINE for t in entry["tokens"]) if entry["tree"] else n_raw,
-        export=bool(NB_EXPORT_KEYS & d.keys()), exportd="exportd" in d, exports="exports" in d, hide="hide" in d,
+        export=bool(NB_EXPORT_KEYS & d.keys()), exportd="exportd" in d, hide="hide" in d,
         skip=_skip_cell("\n".join(entry["lines"]), orig), eval_false=eval_false, mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or eval_false)
     return entry, n_raw
 
@@ -1440,10 +1458,8 @@ def _notebook_cells(nb, path: str) -> tuple[list, list, bool]:
         source, typ = cell.source, cell.cell_type
         if typ == "markdown":
             if not source.strip(): continue
-            d, orig_lines = cell.directives, source.splitlines()
-            narr_cells.append(dict(typ="md", id=cell.get("id", "unknown"), path=path, source=source, orig_lines=orig_lines,
-                comments={}, export=bool(NB_EXPORT_KEYS & d.keys()), hide="hide" in d,
-                skip=any(_has_pragma(line, "chkstyle: skip") for line in orig_lines[:5])))
+            narr_cells.append(dict(typ="md", hide="hide" in cell.directives,
+                skip=any(_has_pragma(line, "chkstyle: skip") for line in source.splitlines()[:5])))
             continue
         if typ != "code": continue
         has_exp = has_exp or "default_exp" in cell.directives
@@ -1583,45 +1599,6 @@ def _def_weight(node) -> float:
     priv = node.name.startswith("_") and not node.name.endswith("_")
     return 0.5 if priv and getattr(node, "end_lineno", node.lineno) == node.lineno and len(node.body) == 1 else 1
 
-def _md_blocks_nb(src: str) -> list: return [b for b in md_blocks(src) if b.kind != "blank"]
-
-def _is_md_example(src: str) -> bool:
-    if not (nbs := _md_blocks_nb(src)): return False
-    b0, f0 = nbs[0], nbs[0].lines[0].lstrip()
-    return b0.kind == "fence" or f0.startswith("![") or (b0.kind == "block" and not f0.startswith("#"))
-
-def _is_heading_md(cell: dict | None) -> bool:
-    if not cell or cell["typ"] != "md" or not (pbs := _md_blocks_nb(cell["source"])): return False
-    return all(l.lstrip().startswith("#") for b in pbs for l in b.lines)
-
-def _dangling_colon_reason(cells: list[dict], idx: int) -> str | None:
-    "Why a trailing-colon markdown cell has no visible example following it, or None if valid."
-    c, nxt = cells[idx], cells[idx + 1] if idx + 1 < len(cells) else None
-    if c["export"]:
-        for n in cells[idx + 1:]:
-            if n["typ"] == "md" and n["export"]: break
-            if n["typ"] == "code" and n["exportd"]: return None
-    if nxt is None: return "end of notebook"
-    if nxt["hide"]: return "a hidden cell"
-    if nxt["typ"] == "md": return None if _is_md_example(nxt["source"]) else "a markdown cell"
-    if nxt["exportd"] or nxt["exports"] or not nxt["export"]: return None
-    if c["source"].lstrip().startswith("#") or _is_heading_md(cells[idx - 1] if idx > 0 else None): return None
-    return "an exported cell"
-
-def _check_dangling_colons(cells: list[dict], nb, issues: list[Issue]):
-    "Flag visible markdown ending in `:` without a following visible example or matching `#| exportd`."
-    for idx, c in enumerate(cells):
-        if c["typ"] != "md" or c["hide"] or c["skip"] or re.search(r"<!--[^>]*chkstyle:\s*(?:skip|ignore)", c["source"]): continue
-        bs = _md_blocks_nb(c["source"])
-        if not bs or bs[-1].kind == "fence": continue
-        line = bs[-1].lines[-1].rstrip()
-        if not line.endswith(":") or line.endswith("::") or line.lstrip().startswith("#"): continue
-        if not (reason := _dangling_colon_reason(cells, idx)): continue
-        lineno = bs[-1].start + len(bs[-1].lines)
-        ctx_ids = (cells[idx + 1]["id"],) if idx + 1 < len(cells) else ()
-        msg = _with_hint(f"markdown ending in ':' followed by {reason}", "add a visible example after ':', move function prose after its definition, or end with '.'")
-        issues.append(Issue("dangling-colon", c["path"], lineno, msg, [c["orig_lines"][lineno - 1]], cell_id=c["id"], context_ids=ctx_ids, _nb=nb))
-
 def _check_cell_defs(c, body, nb, issues):
     defs = [d for d in body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     score, over = 0, None
@@ -1666,7 +1643,6 @@ def _check_implementation_run(run, nb, issues):
 def _check_notebook_narrative(cells: list[dict], has_exp: bool, path: str, nb, issues: list[Issue]):
     "Narrative rules for fastship docs notebooks: keep cells small and interleave markdown prose with the code."
     if not (os.path.basename(path) == "index.ipynb" or has_exp): return
-    _check_dangling_colons(cells, nb, issues)
     run, examples, after_prose = [], [], False
     for c in cells:
         if c["skip"] or c["hide"]: continue

@@ -417,7 +417,6 @@ fastship notebooks are literate source: the rendered page is documentation, so c
 | `long-implementation-run` | the exported statement score exceeds 24 without a markdown/non-exported-code pair |
 | `comment-in-example` | a non-exported cell contains a comment (docments excluded): the comment usually belongs in a markdown cell |
 | `example-run` | more than 3 non-exported cells in a row with no markdown or `show_doc(...)` cell between (import and `#| exportd` cells don't count) |
-| `dangling-colon` | a visible markdown cell ends in `:` without a following visible example (`#| hide`, markdown/EOF, or exported code; section intros under headings, `#| export` prose with later `#| exportd`, `#| exports`, and visual/fence markdown blocks are exempt) |
 
 `long-implementation-run` scores statements across cell boundaries, including statements inside functions and classes. Each `def`, `async def`, and `class` scores 3. Other statements score 1. A function with one simple body statement scores 1 total, including property getters and other tiny methods. This is a structural check: line wrapping does not change the score, and a body containing control flow or another definition is not simple. Imports, docstrings, and directives do not count. A markdown cell followed by substantive non-exported code resets the score. Markdown alone and example code alone do not reset it. An intervening exported statement breaks the pair. Import-only and directive-only cells do not break the pair or complete it. Cells that cannot be parsed use their code-line count instead.
 

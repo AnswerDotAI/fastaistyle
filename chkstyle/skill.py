@@ -28,7 +28,7 @@ notation: /why
 - multi-line docmented `def`: newline after `(`, 4-space params, `)->...:` at opener indent (`continuation-indent` aligns closer)
 - nested builder/component trees: `nested-builder-call` splits ≥2 `PascalCase` children or nesting depth ≥2 (keeps leaf and inline-prose calls on one line); bind inner tree before wrapping call to avoid `continuation-indent`
 - `semicolon`: 2-statement `.ipynb` line ending in non-call expr (`x = expr; x`) exempt (flagged in `.py` and calls); `:` before `;` = `manual`
-- narrative: `long-implementation-run` flushes at stretch end (reset/EOF) with score, cell/def counts, span, `context_ids`; `example-run` skips `#| exportd`, resets on `show_doc(...)`; `too-many-defs` weights 1-line `_helper` at `0.5`; `comment-in-example` strict (useful → markdown, else omit); `dangling-colon` flags trailing-`:` md before `#| hide`, heading/prose/EOF, or `#| export` (exempts heading intros, `#| export` with later `#| exportd`, `#| exports`, visual/fence md)
+- narrative: `long-implementation-run` flushes at stretch end (reset/EOF) with score, cell/def counts, span, `context_ids`; `example-run` skips `#| exportd`, resets on `show_doc(...)`; `too-many-defs` weights 1-line `_helper` at `0.5`; `comment-in-example` strict (useful → markdown, else omit)
 - notebook lesson/narrative craft: `doc(aai_pyskills.nbreview)`
 """
 
