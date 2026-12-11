@@ -378,7 +378,7 @@ def process(x: int, name: str) -> Result: ...
 ```
 
 ### `nested generics depth >= 2` (`nested-generics`)
-Keep parameter and return annotations simple. Deep nesting makes them hard to read.
+Keep parameter and return annotations simple. For an outer `Annotated[T, ...]`, only `T` counts toward nesting depth. For example, `Annotated[list[int], "rows"]` passes; the fixer changes `Annotated[list[list[int]], "rows"]` to `Annotated[list[list], "rows"]`.
 
 ```python
 # Bad

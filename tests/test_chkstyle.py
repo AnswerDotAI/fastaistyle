@@ -608,6 +608,9 @@ def test_closer_alignment_barrels_tables_and_return_generics():
     assert _fix(pad2, ["inefficient-multiline-expression"]) == 'd = {"a": 1, "bb": "keep  spaces"}\n'
     ret_g = "def step(grid: list[list[int]]) -> list[list[int]]: return grid\n"
     assert _fix(ret_g, ["nested-generics"]) == "def step(grid: list[list]) -> list[list]: return grid\n"
+    wrapped = 'def step(xs: Annotated[list[int], tags[a[b]]]) -> typing.Annotated[list[list[int]], "rows", tags[a[b]]]: return xs\n'
+    assert [i.rule for i in _check(wrapped)] == ["nested-generics"]
+    assert _fix(wrapped, ["nested-generics"]) == wrapped.replace("list[list[int]]", "list[list]")
     assert "continuation-indent" in chkstyle.SAFE_FIX_RULES and "inefficient-multiline-expression" in chkstyle.SAFE_FIX_RULES
     assert chkstyle.RISKY_FIX_RULES == {"unused-import"}
     assert chkstyle.check_source("from . import admin\nfrom .app import app\n__all__ = ['app']\n", "pkg/setup_app.py") == []

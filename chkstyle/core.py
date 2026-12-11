@@ -964,6 +964,12 @@ def _builder_call_issues(ctx: _SourceCtx, bad_indent_lines=()) -> list[Issue]:
     walk(ctx.tree)
     return issues
 
+def _annotation_type(node):
+    match node:
+        case ast.Subscript(value=ast.Name(id="Annotated") | ast.Attribute(attr="Annotated"), slice=ast.Tuple(elts=[typ, _, *_])):
+            return _annotation_type(typ)
+    return node
+
 def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[Issue]:
     "Issues for an annotation node."
     issues = []
@@ -974,6 +980,7 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[
             msg = _with_hint("inefficient multiline annotation", "condense to fewer lines or extract part of the type into a named alias")
             _append_issue(issues, _new_issue(ctx, "inefficient-multiline-annotation", node.lineno, msg, seg_lines))
     if not check_nested: return issues
+    node = _annotation_type(node)
     depth = _max_subscript_depth(node)
     if depth >= 2:
         msg = _with_hint(f"nested generics depth {depth}", "simplify or alias nested parts; less precise is fine if still correct")
