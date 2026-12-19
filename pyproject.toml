@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastaistyle"
-dynamic = ["version"]
 description = "Style checker for fast.ai coding conventions"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +16,7 @@ classifiers = [
 ]
 
 dependencies = ["fastcore>=2.3.18", "execnb>=0.4.0", "pyflakes", "rgapi", "cognitive-complexity"]
+version = "0.0.26"
 
 [project.optional-dependencies]
 dev = [
@@ -38,9 +38,6 @@ chkstyle = "chkstyle._modidx:d"
 
 [project.entry-points.pyskills]
 fastaistyle = "chkstyle.skill"
-
-[tool.setuptools.dynamic]
-version = { attr = "chkstyle.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["chkstyle"]
