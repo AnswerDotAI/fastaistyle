@@ -15,7 +15,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
 ]
 
-dependencies = ["fastcore>=2.3.18", "execnb>=0.4.0", "pyflakes", "rgapi", "cognitive-complexity"]
+dependencies = ["fastcore>=2.3.18", "ipycore>=0.1.0", "pyflakes", "rgapi", "cognitive-complexity"]
 version = "0.0.26"
 
 [project.optional-dependencies]
