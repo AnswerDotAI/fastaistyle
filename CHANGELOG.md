@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## 0.0.26
+
+### New Features
+
+- Switch chkstyle cell syntax parsing from execnb to ipycore ([#44](https://github.com/AnswerDotAI/fastaistyle/pull/44)), thanks to [@jph00](https://github.com/jph00)
+- Remove dangling-colon rule and refactor py312-string f-string tracking with dataclasses ([#43](https://github.com/AnswerDotAI/fastaistyle/issues/43))
+
+
 ## 0.0.25
 
 ### New Features
