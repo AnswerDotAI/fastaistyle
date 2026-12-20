@@ -118,6 +118,22 @@ Directory traversal respects `.gitignore` and `.ignore` files automatically alon
 
 The checker prints violations with file paths, line numbers, the offending code, and a short fix hint. When violations are found, it also prints a reminder to prioritize clarity and match the spirit of the style guide.
 
+### Reviewing design smells
+
+Run `chkstyle --smells` to see design questions instead of style violations. The command checks Python files and notebook cells. It never edits code, and findings leave the exit status at zero.
+
+```bash
+chkstyle --smells src/
+chkstyle --smells --ignore data-munging --skip-path vendor
+```
+
+- `accumulator-loop`: A loop appends to a list that starts empty. Would a comprehension make the transformation clearer? If each item takes several steps, could you name and test those steps in a helper?
+- `data-munging`: A function contains at least two splitting, partitioning, replacement, regex or slicing expressions. The report groups them by function and counts nested functions separately. Could the producer return structured data, or could an existing parser read it?
+
+A loop that appends parsed records can trigger both checks. Look at the input first. Getting structured records directly may remove the whole loop.
+
+The usual path exclusions, rule ignores and inline pragmas apply.
+
 ### Jupyter Notebook Support
 
 `chkstyle` automatically checks Python `.ipynb` files alongside `.py` files (notebooks with non-Python kernels such as BPL or APL are skipped). For notebooks, violations show the cell ID and line number within the cell:
@@ -407,7 +423,7 @@ Reports functions scoring above 25 with [cognitive-complexity](https://pypi.org/
 
 ### Notebook narrative rules
 
-fastship notebooks are literate source: the rendered page is documentation, so code needs markdown prose around it. These rules run only on notebooks with a `#| default_exp` cell, and on `index.ipynb`. Set `nb-narrative = false` in `[tool.chkstyle]` to turn them all off, or ignore individual rule ids as usual. Cells with `#| hide`, and cells with a skip pragma, are exempt. Export directives are recognized in both `#|` comment and cell-metadata form.
+These rules run on notebooks with a `#| default_exp` cell and on `index.ipynb`. Set `nb-narrative = false` in `[tool.chkstyle]` to turn them all off, or ignore individual rule IDs. Only published Markdown separates examples. A hidden heading such as `## Export -` does not. The checker counts exported code as implementation, even when the rendered page omits it. Hidden code and cells with `#| chkstyle: skip` are exempt. Directives can appear in source or cell metadata.
 
 | Rule id | Fires when |
 |---|---|
@@ -424,7 +440,7 @@ The rule reports each stretch once when it ends (at the next markdown/example pa
 
 ## Opting Out
 
-Sometimes you have a good reason to format code a specific way. The checker supports pragmas:
+To skip a whole notebook cell, put `#| chkstyle: skip` in its leading directives or set `metadata.nbdev.chkstyle` to `"skip"`. Use Python comments for individual lines, nodes and regions in both notebooks and `.py` files:
 
 ```python
 # Ignore a single line
@@ -449,9 +465,7 @@ carefully_formatted = {
 }
 # chkstyle: on
 
-# Skip an entire file - or, in a notebook, the containing cell
-# (must be in the first 5 lines of the file or cell; works even
-# when the source cannot parse, unlike the other pragmas)
+# Skip a Python file, even if it doesn't parse (first five lines)
 # chkstyle: skip
 ```
 
