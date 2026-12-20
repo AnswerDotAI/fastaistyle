@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.28
+
+### New Features
+
+- Add chkstyle --smells and make Python autofixes syntax-aware ([#46](https://github.com/AnswerDotAI/fastaistyle/pull/46)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.27
 
 ### New Features
