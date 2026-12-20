@@ -252,7 +252,7 @@ def test_source_segment_matches_the_stdlib_for_multiline_and_utf8_nodes():
 def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_locations():
     sources = ["v = %apl ⍳3\nx: int = 2", "files = !ls\ny: int = 3", "len??\nz: int = 4",
         "if ready:\n    v = %apl ⍳3\nx: int = 5", 'text = """literal\n%apl ⍳3\n"""\nx: int = 6',
-        "!codex exec --json \\\n    -c key=val \\\n    'p' > out.jsonl\nz: int = 7", "%%bash\nls | wc -l", "# chkstyle: skip\nnot valid Python!\n",
+        "!codex exec --json \\\n    -c key=val \\\n    'p' > out.jsonl\nz: int = 7", "%%bash\nls | wc -l", "# comment\n%%bash\nls | wc -l", "# chkstyle: skip\nnot valid Python!\n",
         "import nbdev; nbdev.nbdev_export()", "import fastship; fastship.ship_export()",
         "x = load(); x", "x = load(); show(x)", "x = 1; y = 2; x", "a = 1; b = 2"]
     nb = _nb(sources)

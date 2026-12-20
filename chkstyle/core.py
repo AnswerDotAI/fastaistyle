@@ -1400,31 +1400,13 @@ def fix_file(
     return True
 
 
-def _neutralize_ipython(lines: list[str]) -> list[str]:
-    "Mask IPython syntax with equal-length Python placeholders, retaining source positions."
-    from ipycore.inputtransformer2 import TransformerManager, TokenTransformBase, make_tokens_by_line
-    lines = [line + "\n" for line in lines]
-    manager = TransformerManager()
-    while True:
-        tokens = make_tokens_by_line(lines)
-        candidates = [t for cls in manager.token_transformers if (t := cls.find(tokens))]
-        for t in sorted(candidates, key=TokenTransformBase.sortby):
-            try: transformed = t.transform(lines)
-            except SyntaxError: continue
-            # Token transforms replace a command (including continuations) with one Python line.
-            end = t.start_line + len(lines) - len(transformed) + 1
-            for i in range(t.start_line, end):
-                col = t.start_col if i == t.start_line else 0
-                replacement = "0" if i == t.start_line else ""
-                lines[i] = lines[i][:col] + replacement.ljust(len(lines[i]) - col - 1) + "\n"
-            break
-        else: return [line[:-1] for line in lines]
-
 def _prepare_cell(source, path):
     "Parse the masked Python once, retaining the original text and line endings for edits."
+    from ipycore.transform import mask_lines
     orig = source.splitlines()
-    magic = source.lstrip().startswith("%%")
-    lines = orig if magic else _neutralize_ipython(orig)
+    masked = mask_lines(orig)
+    magic = masked is None
+    lines = orig if magic else masked
     parsed = "".join(line + _line_ending(raw) for line, raw in zip(lines, source.splitlines(True)))
     ctx, errors = (None, []) if magic else _source_ctx(parsed, path)
     tokens = ctx.tokens if ctx else [] if magic else _tokenize(parsed)
