@@ -3,7 +3,6 @@ import ast, json, textwrap
 
 import chkstyle
 from fastcore.nbio import mk_cell, new_nb, write_nb
-import pytest
 
 
 def _source(src): return textwrap.dedent(src).lstrip()
@@ -108,11 +107,16 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
         )
         invalid_kwargs = {"class": 1, "b": 2, "c": 3}
         duplicate_keys = {"a": 1, "a": 2, "b": 3}
+        unpacked = {"a": 1, "b": 2, "c": 3, **costs}
         ''')
     issues = _check(src)
     assert _rules(issues) == {"lhs-assignment-annotation", "closing-bracket", "nested-generics"}
     assert all(i.category == "manual" for i in issues) and "[manual]" in str(issues.summary())
     assert "[safe-fix: 1, manual: 1]" in str(_check("a = 1; b = 2\ntry: a = 1; b = 2\nexcept Exception: pass\n").summary())
+    assert _fix('s = "a;b"; print(s);') == 's = "a;b"\nprint(s);'
+    assert _fix("url = 'https://fast.ai'; print(url)") == "url = 'https://fast.ai'\nprint(url)"
+    branch = "if x: a(); b()\nelse: c(); d()"
+    assert _fix(branch) == branch
     fixed = _fix(src)
     assert fixed == src
     ns = _run(fixed)
@@ -218,6 +222,7 @@ def test_pragmas_and_generated_headers_protect_sources_from_checking_and_fixing(
 
 
 def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes():
+    assert _fix("import os; x = 1") == "x = 1"
     src = _source('''
         from typing import TYPE_CHECKING
         import os, sys, math, pathlib, json, re
@@ -245,14 +250,17 @@ def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes
 
 def test_source_segment_matches_the_stdlib_for_multiline_and_utf8_nodes():
     src = 'x = {"a": 1,\n     "é": [2, 3]}\ny = "ü"; z = f(1,\n  2)\n'
-    for node in ast.walk(ast.parse(src)):
-        if hasattr(node, "lineno"): assert chkstyle.core._get_source_segment(src, node) == ast.get_source_segment(src, node)
+    ctx,_ = chkstyle.core._source_ctx('t.py', *chkstyle.core._split_source(src))
+    for node in ast.walk(ctx.tree):
+        if hasattr(node, "lineno"): assert chkstyle.core._get_source_segment(ctx, node) == ast.get_source_segment(src, node)
+    src = 's = "a\u2028abcdefghij"\r\nx: int = 2; print(x)'
+    assert _fix(src) == 's = "a\u2028abcdefghij"\r\nx = 2\r\nprint(x)'
 
 
 def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_locations():
     sources = ["v = %apl ⍳3\nx: int = 2", "files = !ls\ny: int = 3", "len??\nz: int = 4",
         "if ready:\n    v = %apl ⍳3\nx: int = 5", 'text = """literal\n%apl ⍳3\n"""\nx: int = 6',
-        "!codex exec --json \\\n    -c key=val \\\n    'p' > out.jsonl\nz: int = 7", "%%bash\nls | wc -l", "# comment\n%%bash\nls | wc -l", "# chkstyle: skip\nnot valid Python!\n",
+        "!codex exec --json \\\n    -c key=val \\\n    'p' > out.jsonl\nz: int = 7", "%%bash\nls | wc -l", "# comment\n%%bash\nls | wc -l", "#| chkstyle: skip\nnot valid Python!\n",
         "import nbdev; nbdev.nbdev_export()", "import fastship; fastship.ship_export()",
         "x = load(); x", "x = load(); show(x)", "x = 1; y = 2; x", "a = 1; b = 2"]
     nb = _nb(sources)
@@ -262,7 +270,7 @@ def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_loc
         ("cell0", 2), ("cell1", 2), ("cell2", 2), ("cell3", 3), ("cell4", 4), ("cell5", 4)]
     crlf = "v = %apl ⍳3\r\nx: int = 2\r\n"
     edit, error = _check_nb([crlf, "x = ("])
-    start, end, repl = edit.edit
+    (start, end), repl = edit.edit
     assert crlf[:start] + repl + crlf[end:] == "v = %apl ⍳3\r\nx = 2\r\n"
     assert (error.rule, error.cell_id, error.lineno) == ("syntax-error", "cell1", 1)
     assert chkstyle.fix_nb(nb, {"lhs-assignment-annotation", "single-statement-body", "semicolon"}, "t.ipynb")
@@ -280,7 +288,7 @@ def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cel
     nb = _nb(["#| export\nimport os, sys, math\n", "import json\n", "print(sys.version_info)\n",
         dict(source="print(os.getcwd())\n", metadata={"nbdev": {"export": "true"}}),
         "from contextlib import nullcontext\nwith nullcontext(): pass\n", "#| exec_doc\nimport typing\nprint(typing.Any)\n",
-        "#| export\n# chkstyle: skip\nprint(math.pi)\n",
+        "#| export\n#| chkstyle: skip\nprint(math.pi)\n",
         "import nbdev; nbdev.nbdev_export()\n"])
     issues = chkstyle.check_nb(nb, "t.ipynb")
     assert [(v.rule, v.cell_id, v.lineno) for v in issues] == [
@@ -295,9 +303,11 @@ def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cel
     assert _rules(chkstyle.check_nb(nb, "t.ipynb")) == {"unused-import"}
     nb.cells.append(mk_cell("#| export\n_all_ = ['collections']\n", id="cell8"))
     assert chkstyle.check_nb(nb, "t.ipynb") == []
-    mix = "import os\nos.getcwd()\n"
+    mix = "note = '# chkstyle: off'\nimport os\nos.getcwd()\n"
     assert chkstyle.check_nb(_nb([mix]), "plain.ipynb") == []
     assert _rules(chkstyle.check_nb(_nb(["show_doc(int)\n", mix]), "sd.ipynb")) == {"mixed-imports"}
+    skipped = _nb([dict(source="x: int = 1", metadata={"nbdev": {"chkstyle": "skip"}})])
+    assert not chkstyle.check_nb(skipped, "index.ipynb") and not chkstyle.fix_nb(skipped, {"all"})
     assert chkstyle.check_nb(new_nb([mk_cell("# Title\n\n- skip_showdoc: true\n", "markdown"), mk_cell("#| export\nx = 1\n"), mk_cell(mix)]), "skip.ipynb") == []
     assert chkstyle.check_nb(new_nb([mk_cell("---\nskip_showdoc: true\n---\n", "raw"), mk_cell("#| export\nx = 1\n"), mk_cell(mix)]), "skip2.ipynb") == []
     ev_nb = _nb(["#| export\nimport sys\n", "#| eval: false\nimport os\n", "print(sys.version_info)\n", "import fastship; fastship.ship_export()\n"])
@@ -305,12 +315,13 @@ def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cel
     assert len(ev_iss) == 1 and ev_iss[0].rule == "exported-import-nonexport" and "cell1" not in ev_iss[0].msg and "cell3" not in ev_iss[0].msg
 
 
-@pytest.mark.xfail(raises=AssertionError, strict=True, reason="A skipped unparsable cell poisons valid-cell import analysis.")
-def test_skipped_invalid_cell_preserves_import_usage_in_valid_notebook_cells():
+def test_notebook_import_usage_tracks_the_original_node():
     cells = ["#| export\nimport sys\n", "print(sys.version_info)\n"]
     expected = _check_nb(cells)
     assert _rules(expected) == {"exported-import-nonexport"}
-    assert _check_nb([*cells, "# chkstyle: skip\nnot valid Python!\n"]) == expected
+    assert _check_nb([*cells, "#| chkstyle: skip\nnot valid Python!\n"]) == expected
+    repeated = ["#| export\nimport sys", "#| exec_doc\nimport sys\nprint(sys.version_info)"]
+    assert _rules(_check_nb(repeated)) == {"unused-import"}
 
 
 def test_notebook_narrative_tracks_lessons_in_document_order_not_cell_layout():
@@ -329,8 +340,12 @@ def test_notebook_narrative_tracks_lessons_in_document_order_not_cell_layout():
     assert "cell2:c:\n1: #| export" in str(runs[0].view())
     for gap in (["helper()\n"], [lesson[0], "import math\n"], [lesson[0], extra, lesson[1]]):
         assert rule in _rules(_check_nb([*intro, exported, *gap, extra]))
-    setup = ["#| export\nimport math\n", "#| export\n", "#| hide\nhelper()\n", "# chkstyle: skip\nhelper()\n"]
+    setup = ["#| export\nimport math\n", "#| export\n", "#| hide\nhelper()\n", "#| chkstyle: skip\nhelper()\n"]
     assert rule not in _rules(_check_nb([*intro, exported, lesson[0], *setup, lesson[1], exported]))
+    for prose in ("## Setup -", "#| chkstyle: skip\nExplanations", "#| echo: false"):
+        assert rule in _rules(_check_nb([*intro, exported, dict(cell_type="markdown", source=prose), lesson[1], extra]))
+    visible = dict(cell_type="markdown", source="## How to use # chkstyle: skip")
+    assert rule not in _rules(_check_nb([*intro, exported, visible, lesson[1], extra]))
     assert _rules(_check_nb([*intro, "#| export\n# chkstyle: ignore\n" + "x = 1\n" * 24 + "y: int = 2\n"])) == {"lhs-assignment-annotation"}
 
 
@@ -417,6 +432,9 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     assert "0 violations in 1 file(s)" in capsys.readouterr().out
     crlf = tmp_path / "other/crlf.py"
     crlf.write_bytes(b'def f(x):\r\n    """Wrap\r\n    here."""\r\n    if x:\r\n        return 1\r\n')
+    issue = next(i for i in chkstyle.check_file(crlf) if i.rule == 'hard-wrapped-docstring')
+    (a,b),_ = issue.edit
+    assert crlf.read_bytes()[a:b] == b'"""Wrap\r\n    here."""'
     assert chkstyle.fix_file(str(crlf), chkstyle.SAFE_FIX_RULES)
     assert crlf.read_bytes() == b"def f(x):\r\n    'Wrap here.'\r\n    if x: return 1\r\n"
     _write(tmp_path, "pyproject.toml", '[project]\nrequires-python = "==3.13.*"\n[tool.uv.workspace]\nmembers = ["./*"]\n')
@@ -482,6 +500,18 @@ def test_hard_wrapped_docstrings_and_long_loops():
     assert _run(fixed)["wrapped"].__doc__ == r"Return \n path from x." and "\"\"\"Return" not in fixed
     assert 'Line one\n    line two."""  # keep' in fixed
     assert _rules(_check_nb(["def f():\n    '''One\n    two.'''\n    return 1\n"])) == {"hard-wrapped-docstring"}
+
+    escaped = _source(r'''
+        def f():
+            """
+            Read the
+            following list:
+
+            \x2d one
+            \x2d two
+            """
+        ''')
+    assert _fix(escaped) == escaped.replace("the\n    following", "the following")
     body20 = "\n".join([f"    x += {i}" for i in range(20)] + ["", "    # note"])
     assert "long-loop" not in _rules(_check(f"x = 0\nfor i in range(2):\n{body20}\n"))
     body21 = "\n".join(f"    x += {i}" for i in range(21))
@@ -496,6 +526,34 @@ def test_cognitive_complexity_boundary_and_nested_function():
     issues = [i for i in _check(src) if i.rule == "cognitive-complexity"]
     assert {i.lineno for i in issues} == {27, 28}
     assert any("high has cognitive complexity 26" in i.msg for i in issues)
+
+def test_smells_group_by_function_and_respect_opt_outs(tmp_path, capsys):
+    py = _write(tmp_path, 'records.py', r'''
+        def records(raw):
+            rows = []
+            for record in raw.split('\0'):
+                if not record: continue
+                code,path = record[:2],record[3:]
+                rows.append((code, path))
+            return rows
+
+        def name(path):
+            def first(s): return s.split('/')[0]
+            return first(path.replace('\\', '/'))
+    ''')
+    nb = _nb(["def tidy(s): return re.sub(' +', ' ', s.replace('_', ' '))", "a = 1; b = 2"])
+    write_nb(nb, tmp_path/'names.ipynb')
+    args = ['chkstyle', '--smells', '--show-rule', str(tmp_path)]
+    assert chkstyle.main(args) == 0
+    out = capsys.readouterr().out
+    assert out.count('[accumulator-loop]') == 1 and out.count('[data-munging]') == 2
+    assert "code,path = record[:2],record[3:]" in out and "if not record:" not in out
+    acc = next(i for i in chkstyle.source_issues(py.read_text(), py.name, smells=True) if i.rule == "accumulator-loop")
+    assert "if not record:" not in acc.preview() and "if not record:" in acc.view() and "rows.append" in acc.view()
+    assert 'names.ipynb:cell[cell0]' in out and '[semicolon]' not in out
+    assert chkstyle.main([*args, '--ignore', 'data-munging', '--skip-path', py.name]) == 0
+    out = capsys.readouterr().out
+    assert '[accumulator-loop]' not in out and '[data-munging]' not in out
 
 def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
     src = _source('''
@@ -582,6 +640,9 @@ def test_closer_alignment_barrels_tables_and_return_generics():
     assert _fix(two_t, ["closing-bracket"]) == "hdrs = (\n    SortableJS('.s'),\n    MarkdownJS('.m'))\n"
     one_t = "x = (\n    f(1),\n)\n"
     assert _fix(one_t, ["closing-bracket"]) == "x = (\n    f(1),)\n"
+    sub = 'x = d[\n    key,\n]\n'
+    for rules in (["closing-bracket"], ["inefficient-multiline-expression"], ["all"]):
+        assert ast.dump(ast.parse(_fix(sub, rules))) == ast.dump(ast.parse(sub))
     star_ret = 'def f(xs):\n    return *xs, Div(\n        hx_get="/more",\n        hx_swap="afterend",\n    )\n'
     assert _fix(star_ret, ["all"]) == 'def f(xs): return *xs, Div(hx_get="/more", hx_swap="afterend")\n'
     assert chkstyle.check_source("from os import path\nfrom sys import argv\n", "pkg/barrel.py") == []

@@ -38,6 +38,7 @@ Keep the code compact, readable, and consistent with the surrounding file. Prefe
 - Use comprehensions or inline expressions when they improve clarity.  
   - Good: `ids = [m["header"]["msg_id"] for m in msgs]`  
   - Bad: `ids = []\nfor m in msgs: ids.append(m["header"]["msg_id"])`  
+- See [Smells](chkstyle/skill.py#L11) for examples of tracing `chkstyle --smells` findings through callers and data sources.
 
 ## Typing
 - Never add type annotations to LHS assignments (e.g. `x: int = 1`), except dataclass fields.  
