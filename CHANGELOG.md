@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.27
+
+### New Features
+
+- Use ipycore.transform.mask_lines for IPython syntax masking ([#45](https://github.com/AnswerDotAI/fastaistyle/pull/45)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.26
 
 ### New Features
