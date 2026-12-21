@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.30
+
+### New Features
+
+- Use Fastship's frontmatter rules when checking notebook prose ([#48](https://github.com/AnswerDotAI/fastaistyle/pull/48)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.29
 
 ### New Features
