@@ -16,7 +16,7 @@ classifiers = [
 ]
 
 dependencies = ["fastcore>=2.3.28", "ipycore>=0.1.1", "pyflakes", "rgapi", "cognitive-complexity"]
-version = "0.0.29"
+version = "0.0.30"
 
 [project.optional-dependencies]
 dev = [
