@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.29
+
+### New Features
+
+- Add design smells, code metrics and workspace review ([#47](https://github.com/AnswerDotAI/fastaistyle/pull/47)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.28
 
 ### New Features
