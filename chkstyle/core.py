@@ -19,7 +19,7 @@ from cognitive_complexity.utils.ast import has_recursive_calls, is_decorator, pr
 from fastcore.basics import PrettyString, str2bool
 from fastcore.foundation import L
 from fastcore.meta import delegates
-from fastcore.nbio import CellRow, FoundCells, Notebook, cell_frontmatter, dir_tag, is_export_call, md_frontmatter, mk_cell, nb_lang, prev_line, read_nb, write_nb
+from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, frontmatter_cells, is_export_call, mk_cell, nb_lang, prev_line, read_nb, write_nb
 from fastcore.pyparse import PySource
 from fastcore.tools import replace_spans, view_lines
 from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
@@ -1476,18 +1476,13 @@ def _prose(cell):
 
 def _notebook_cells(nb, path: str):
     "Collect code for import and style checks, and mark published prose with None between narrative cells."
-    code_cells, narr_cells, module, fm = [], [], None, {}
+    code_cells, narr_cells, module = [], [], None
+    fm, used = frontmatter_cells(nb)
     for i, cell in enumerate(nb.cells):
-        source, typ = cell.source, cell.cell_type
-        if typ != "code":
-            if typ == "raw" or (typ == "markdown" and i == 0 and source.lstrip().startswith("---")): d = cell_frontmatter(source)
-            elif typ == "markdown" and "title" not in fm: d = md_frontmatter(source)
-            else: d = {}
-            if d: fm.update(d)
-            elif typ == "markdown" and _prose(cell): narr_cells.append(None)
-            continue
+        if cell.cell_type == "markdown" and i not in used and _prose(cell): narr_cells.append(None)
+        if cell.cell_type != "code": continue
         if module is None: module = cell.directive("default_exp")
-        if not source.strip(): continue
+        if not cell.source.strip(): continue
         entry, n_raw = _code_cell(cell, path)
         if not entry["magic"]: code_cells.append(entry)
         if n_raw and not entry["skip"] and not entry["hide"]: narr_cells.append(entry)
