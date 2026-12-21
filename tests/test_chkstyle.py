@@ -1,5 +1,6 @@
 # chkstyle: skip
-import ast, json, textwrap
+import ast, csv, json, textwrap
+from pathlib import Path
 
 import chkstyle
 from fastcore.nbio import mk_cell, new_nb, write_nb
@@ -223,6 +224,10 @@ def test_pragmas_and_generated_headers_protect_sources_from_checking_and_fixing(
 
 def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes():
     assert _fix("import os; x = 1") == "x = 1"
+    src = "def f():\r\n\timport os\r\n\timport sys\r\n\treturn os.name, sys.path"
+    joined = _fix(src)
+    assert joined == "def f():\r\n\timport os, sys\r\n\treturn os.name, sys.path"
+    assert _fix(joined.replace(", sys.path", "")) == "def f():\r\n\timport os\r\n\treturn os.name"
     src = _source('''
         from typing import TYPE_CHECKING
         import os, sys, math, pathlib, json, re
@@ -467,7 +472,7 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     assert "01_home.ipynb:cell[cell1]:2: [semicolon]" in ns_out and "long-implementation-run" in ns_out and "00_core.ipynb" in ns_out
 
 
-def test_hard_wrapped_docstrings_and_long_loops():
+def test_hard_wrapped_docstrings():
     src = _source(r'''
         """Module line one
         line two.
@@ -512,20 +517,28 @@ def test_hard_wrapped_docstrings_and_long_loops():
             """
         ''')
     assert _fix(escaped) == escaped.replace("the\n    following", "the following")
-    body20 = "\n".join([f"    x += {i}" for i in range(20)] + ["", "    # note"])
-    assert "long-loop" not in _rules(_check(f"x = 0\nfor i in range(2):\n{body20}\n"))
-    body21 = "\n".join(f"    x += {i}" for i in range(21))
-    long_src = f"x = 0\nfor i in range(2):\n{body21}\nwhile x < 0:  # chkstyle: ignore\n{body21}\n"
-    assert [v.lineno for v in _check(long_src) if v.rule == "long-loop"] == [2]
-    assert _fix(long_src, ("long-loop",)) == long_src
+
+
+def test_long_loop_smell():
+    body = "    x += i\n" * 19 + "\n    # note\n    x += i\n"
+    src = f"for i in items:\n{body}while x < 0:\n{body}    x += 1\nfor i in items:  # chkstyle: ignore\n{body}    x += 2\n"
+    assert "long-loop" not in _rules(_check(src))
+    loop, = chkstyle.source_issues(src, "t.py", smells=True)
+    assert loop.rule == "long-loop" and "while x < 0:" in loop.lines and "    x += 1" in loop.lines
 
 
 def test_cognitive_complexity_boundary_and_nested_function():
     guard = "    if x: return\n"
     src = "def ok(x):\n" + guard * 25 + "def outer():\n    async def high(x):\n" + textwrap.indent(guard * 26, "    ")
-    issues = [i for i in _check(src) if i.rule == "cognitive-complexity"]
-    assert {i.lineno for i in issues} == {27, 28}
-    assert any("high has cognitive complexity 26" in i.msg for i in issues)
+    assert "cognitive-complexity" not in _rules(_check(src))
+    issues = chkstyle.source_issues(src, "t.py", smells=True)
+    assert [i.lineno for i in issues if i.rule=="long-function"] == [28]
+    by_line = {i.lineno:i for i in issues if i.rule=="cognitive-complexity"}
+    assert set(by_line)=={27,28}
+    outer,high = by_line[27],by_line[28]
+    assert "high has cognitive complexity 26" in high.msg
+    for issue,points in [(outer, "+2"), (high, "+1")]:
+        assert any(points in line and "if x: return" in line for line in issue.compact().splitlines())
 
 def test_smells_group_by_function_and_respect_opt_outs(tmp_path, capsys):
     py = _write(tmp_path, 'records.py', r'''
@@ -541,7 +554,7 @@ def test_smells_group_by_function_and_respect_opt_outs(tmp_path, capsys):
             def first(s): return s.split('/')[0]
             return first(path.replace('\\', '/'))
     ''')
-    nb = _nb(["def tidy(s): return re.sub(' +', ' ', s.replace('_', ' '))", "a = 1; b = 2"])
+    nb = _nb(["def tidy(s): return re.sub(' +', ' ', s.replace('_', ' '))", "a = 1; b = 2", "def draw(x, y, w, h, color, label): pass"])
     write_nb(nb, tmp_path/'names.ipynb')
     args = ['chkstyle', '--smells', '--show-rule', str(tmp_path)]
     assert chkstyle.main(args) == 0
@@ -554,6 +567,79 @@ def test_smells_group_by_function_and_respect_opt_outs(tmp_path, capsys):
     assert chkstyle.main([*args, '--ignore', 'data-munging', '--skip-path', py.name]) == 0
     out = capsys.readouterr().out
     assert '[accumulator-loop]' not in out and '[data-munging]' not in out
+    assert chkstyle.main([*args, '--summary'])==0
+    summary = capsys.readouterr().out
+    assert 'design: 3' in summary and 'maintainability: 1' in summary
+    assert chkstyle.main([*args, '--group', 'maintainability'])==0
+    out = capsys.readouterr().out
+    assert '[long-parameter-list]' in out and '[accumulator-loop]' not in out and '[data-munging]' not in out
+
+def test_accumulator_loop_skips_exits_side_effects_and_non_append_uses():
+    cases = [
+        "if not x: break\n    r.append(x)", "if x < 0: return r\n    r.append(x)", "if x < 0: raise ValueError\n    r.append(x)",
+        "if r and r[-1] == x: continue\n    r.append(x)", "r.extend(x) if isinstance(x, list) else r.append(x)",
+        "out[x] = x\n    r.append(x)", "obj.last = x\n    r.append(x)", "total += x\n    r.append(x)"]
+    for body in cases:
+        src = f"def f(items, out, obj, total):\n    r = []\n    for x in items:\n        {body.replace(chr(10), chr(10) + '    ')}\n"
+        assert not [i for i in chkstyle.source_issues(src, 'a.py', smells=True) if i.rule == 'accumulator-loop'], body
+    later = "def f(items):\n    r = []\n    for x in items: r.append(x)\n    r.append(0)\n"
+    assert not [i for i in chkstyle.source_issues(later, 'a.py', smells=True) if i.rule == 'accumulator-loop']
+    kept = _source('''
+        def kept(items):
+            rows = []
+            for x in items:
+                rec = dict(v=x)
+                for y in range(2):
+                    if y: break
+                rec['n'] = x
+                rows.append(rec)
+            return rows
+    ''')
+    acc = [i for i in chkstyle.source_issues(kept, 'a.py', smells=True) if i.rule == 'accumulator-loop']
+    assert len(acc) == 1 and 'build rows' in acc[0].msg
+
+def test_metrics_link_exports_across_cells_but_not_examples(tmp_path, capsys):
+    nb = _nb(["#| default_exp sample",
+        "#| export\nimport math\ndef _read(x, strict=False, mode='a'):\n    if strict: return x, mode\ndef _keep(x, k=1): return x + k\ndef _cb(x, k=1): return x + k",
+        "#| export\ndef first(x): return _read(x, True, 'b'), _keep(x, 2), _cb(x, 2)",
+        "#| export\ndef last(x): return _read(x, strict=True, mode='c')",
+        "_read(1)\n_keep(1, 3)\nf = _cb\ndef demo(a, b, c, d, e, f): pass",
+        "#| chkstyle: skip\ndef skipped(): pass"])
+    write_nb(nb, tmp_path/'sample.ipynb')
+    write_nb(_nb(['import sample']), tmp_path/'math.ipynb')
+    rows = {r['name']:r for r in chkstyle.metrics(tmp_path)}
+    assert rows['sample']['cycle_size']==0 and rows['sample']['fan_out']==0
+    assert 'skipped' not in rows and rows['_read']['cell_id']=='cell1' and rows['demo']['example']==1
+    assert rows['_read']['constant_options']==1 and rows['_read']['impact_score']==3 and rows['_read']['unused_defaults']==0
+    assert rows['_keep']['unused_defaults']==1 and rows['_keep']['call_sites']==1 and rows['_cb']['unused_defaults']==0
+    assert chkstyle.main(['chkstyle', '--metrics', '--group', 'design', str(tmp_path)])==0
+    selected = {r['name']:r for r in csv.DictReader(capsys.readouterr().out.splitlines())}
+    assert selected['_read']['constant_options']=='1' and selected['_read']['unused_defaults']=='0' and 'impact_score' not in selected['_read']
+    assert selected['first']['constant_options']=='0' and selected['last']['cell_id']=='cell3' and selected['_read']['test']=='0'
+    assert chkstyle.main(['chkstyle', '--smells', str(tmp_path)])==0
+    report = capsys.readouterr().out
+    assert 'strict=True' in report and '_keep: k always supplied' in report and '_read: strict' not in report and '_cb:' not in report
+    assert 'cell2:2' in report and 'cell3:2' in report and 'demo' not in report
+
+def test_fastship_ship_path_tutorials_cycles_and_test_flag(tmp_path, capsys):
+    assert [chkstyle.review._is_test_path(p) for p in ('demo/test.py', 'ship/00_test.ipynb', 'ship/03a_test.ipynb',
+        'tests/helpers.py', 'tests/__init__.py', 'conftest.py', 'a_test.ipynb')] == [False, False, False, True, True, True, True]
+    for f, txt in [('pyproject.toml', '[project]\nname = "demo"\n[tool.fastship]\n'), ('demo/__init__.py', ''),
+            ('demo/sub/__init__.py', ''), ('demo/core.py', 'from demo.sub.ext import ok\n'), ('site/ship.toml', 'ship-path = "docs"\n')]:
+        _write(tmp_path, f, txt)
+    smelly = "def f(a, b, c, d, e, f): return a"
+    for f, cells in [('ship/01_ext.ipynb', ['#| default_exp sub.ext', '#| export\ndef ok(): return 1']),
+            ('disabled/99_old.ipynb', ['#| default_exp sub.old', '#| export\nfrom demo.core import ok\ndef old(): return ok()']),
+            ('ship/tutorial.ipynb', [smelly]), ('tools/script.ipynb', [smelly]), ('site/docs/guide.ipynb', [smelly]), ('site/util.ipynb', [smelly])]:
+        (tmp_path/f).parent.mkdir(parents=True, exist_ok=True)
+        write_nb(_nb(cells), tmp_path/f)
+    by_file = {(Path(r['path']).relative_to(tmp_path).as_posix(), r['kind']):r for r in chkstyle.metrics(tmp_path)}
+    assert by_file[('demo/__init__.py', 'package')]['cycle_size']==0 and by_file[('demo/__init__.py', 'package')]['test']==0
+    assert (by_file[('ship/tutorial.ipynb', 'function')]['example'], by_file[('tools/script.ipynb', 'function')]['example']) == (1, 0)
+    assert (by_file[('site/docs/guide.ipynb', 'function')]['example'], by_file[('site/util.ipynb', 'function')]['example']) == (1, 0)
+    assert chkstyle.main(['chkstyle', '--smells', str(tmp_path)])==0
+    out = capsys.readouterr().out
+    assert 'tools/script.ipynb' in out and 'ship/tutorial.ipynb' not in out and 'Package cycle' not in out
 
 def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
     src = _source('''
