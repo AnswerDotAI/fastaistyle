@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.31
+
+### Bug Fixes
+
+- Preserve notebook imports used by other cells and find overlooked duplicate code ([#49](https://github.com/AnswerDotAI/fastaistyle/pull/49)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.30
 
 ### New Features
