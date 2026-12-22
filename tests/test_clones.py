@@ -21,11 +21,19 @@ def save_b(x):
 """)
     rows = {node:{} for node in (tree, *tree.body)}
     found = {}
-    analyze(tree, rows, lambda rule,msg,*nodes: found.setdefault(rule, []).append(nodes))
+    analyze(rows, lambda rule,msg,*nodes: found.setdefault(rule, []).append(nodes))
     fragment, = found['duplicate-fragment']
     assert set(found) == {'duplicate-fragment'}
     assert fragment == (*tree.body[0].body[:4], *tree.body[1].body[:4])
     assert [r['duplicate_fragments'] for r in rows.values()] == [0,1,1]
+
+def test_overlapping_candidates():
+    tree = ast.parse(r"""begin(); save(); send(); wait(); send(); wait(); send()
+begin(); save(); send()
+send(); wait(); send()""")
+    rows, found = {tree:{}}, []
+    analyze(rows, lambda rule,msg,*nodes: found.append(nodes))
+    assert found == [(*tree.body[:3], *tree.body[7:10]), (*tree.body[4:7], *tree.body[10:])]
 
 def test_cross_repo_copies(tmp_path):
     a,b = tmp_path/'a',tmp_path/'b'

@@ -127,7 +127,7 @@ class Review:
         bodies, params = methods.analyze(tree, rows, emit)
         calls.analyze(tree, rows, emit, bodies, params, examples=examples)
         classes.analyze(tree, rows, emit)
-        clones.analyze(tree, rows, emit)
+        clones.analyze(rows, emit)
         if example: del rows[tree]
         self.rows.update(rows)
 

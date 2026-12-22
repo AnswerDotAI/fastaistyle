@@ -106,10 +106,12 @@ def _attached_methods(tree):
 
 def analyze(tree, rows, emit):
     bodies, signatures = {}, {}
-    methods = {m for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef) for m in cls.body if isinstance(m, _FUNCTIONS)} | _attached_methods(tree)
+    methods = {m for cls in rows if isinstance(cls, ast.ClassDef) for m in cls.body if isinstance(m, _FUNCTIONS)} | _attached_methods(tree)
     for fn,row in rows.items():
+        if isinstance(fn, ast.Module): continue
+        row['is_method'] = fn in methods or bool(patch_targets(fn))
         if not isinstance(fn, _FUNCTIONS): continue
-        owner = receiver(fn) if fn in methods or patch_targets(fn) else None
+        owner = receiver(fn) if row['is_method'] else None
         params = _signature(fn, owner, row, emit)
         body = fn.body[1:] if _is_docstring_stmt(fn.body[0]) else fn.body
         nodes = list(_local_nodes(body))

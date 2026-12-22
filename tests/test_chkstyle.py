@@ -290,6 +290,9 @@ def test_notebook_fix_preserves_ipython_commands_literal_text_and_diagnostic_loc
 
 
 def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cells():
+    used = _nb(["#| export\nimport os", "#| export\nhere: str = os.getcwd()"])
+    assert chkstyle.fix_nb(used, {"all"})
+    assert [c.source for c in used.cells] == ["#| export\nimport os", "#| export\nhere = os.getcwd()"]
     nb = _nb(["#| export\nimport os, sys, math\n", "import json\n", "print(sys.version_info)\n",
         dict(source="print(os.getcwd())\n", metadata={"nbdev": {"export": "true"}}),
         "from contextlib import nullcontext\nwith nullcontext(): pass\n", "#| exec_doc\nimport typing\nprint(typing.Any)\n",

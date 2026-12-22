@@ -103,7 +103,9 @@ def stub(x=1):
     "doc"
     raise NotImplementedError('todo')
 def cb(x, opt=1): return x
-HOOKS = [cb]
+def hooks():
+    def adapt(cb): return lambda x: cb(x)
+    return [adapt(cb)]
 class Proto:
     def _repr_mimebundle_(self, include=None, exclude=None): return {'text/plain': str(self)}
     def __get__(self, obj, cls=None): return obj
