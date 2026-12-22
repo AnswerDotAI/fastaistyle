@@ -9,7 +9,6 @@ from functools import cache
 from fastcore.pyparse import decor_id, patch_targets
 
 from .core import _is_docstring_stmt, _local_nodes
-from .methods import _attached_methods
 
 _funcs = ast.FunctionDef, ast.AsyncFunctionDef
 _scopes = *_funcs, ast.ClassDef, ast.Lambda
@@ -19,13 +18,31 @@ _SKIP_DECS = set('''abstractmethod overload call_parse dispatch typedispatch sin
 rt ar route get post put delete line_magic cell_magic line_cell_magic register_line_magic register_cell_magic
 register_line_cell_magic'''.split())
 
-def _bindings(tree):
-    "Count possible competing bindings, even inside nested scopes."
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load): yield n.id
-        elif isinstance(n, ast.arg): yield n.arg
-        elif isinstance(n, ast.alias): yield n.asname or n.name.partition('.')[0]
-        elif isinstance(n, (*_funcs, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)): yield n.name
+def _binding(n):
+    if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load): return n.id
+    if isinstance(n, ast.arg): return n.arg
+    if isinstance(n, ast.alias): return n.asname or n.name.partition('.')[0]
+    if isinstance(n, (*_funcs, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)): return n.name
+
+def _name_uses(tree):
+    "Count all competing bindings and collect direct calls or None per read. Only unshadowed value reads can refer to a module callback."
+    counts, refs = Counter(), defaultdict(list)
+    def walk(node, local):
+        values = set()
+        for child in ast.iter_child_nodes(node):
+            if name := _binding(child):
+                counts[name] += 1
+                local.add(name)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                call = node if isinstance(node, ast.Call) and child is node.func else None
+                refs[child.id].append(call)
+                if not call: values.add(child.id)
+            elif isinstance(child, (*_funcs, ast.Lambda)):
+                values.update(walk(child, {name} if name else set()))
+            else: values.update(walk(child, local))
+        return values - local if isinstance(node, (*_funcs, ast.Lambda)) else values
+    callbacks = walk(tree, set())
+    return counts, refs, callbacks
 
 def _bind(fn, call):
     "Provided argument nodes by parameter name, or None for unpacking."
@@ -194,15 +211,10 @@ def _example_calls(examples, targets):
     "Collect direct call bindings (or None for indirect/unpacked uses) from notebook example cells."
     extra = defaultdict(list)
     for ex in examples:
-        bound_names = set(_bindings(ex))
-        refs = Counter(n.id for n in ast.walk(ex) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
-        calls = defaultdict(list)
-        for n in ast.walk(ex):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in targets: calls[n.func.id].append(n)
-        for name,fn in targets.items():
-            if name in bound_names or not refs[name]: continue
-            if refs[name]!=len(calls[name]): extra[fn].append(None)
-            else: extra[fn].extend(_bind(fn, c) for c in calls[name])
+        bound, refs, _ = _name_uses(ex)
+        for name, uses in refs.items():
+            if name in bound or not (fn := targets.get(name)): continue
+            extra[fn].extend(_bind(fn, call) if call else None for call in uses)
     return extra
 
 def _top_funcs(node, cls=None):
@@ -233,18 +245,6 @@ def _dynamic_reads(body, names):
         used.update(src - but)
     return used
 
-def _val_refs(tree):
-    "Names referenced as values (outside direct calls) in an enclosing or sibling scope."
-    called = {n.func for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    def walk(node):
-        out = set()
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child not in called: out.add(child.id)
-            elif isinstance(child, (*_funcs, ast.Lambda)): out.update(walk(child) - set(_bindings(child)))
-            else: out.update(walk(child))
-        return out
-    return walk(tree)
-
 def _fn_unused(fn, names):
     body = fn.body[1:] if _is_docstring_stmt(fn.body[0]) else fn.body
     if not body: return ()
@@ -259,24 +259,22 @@ def _fn_unused(fn, names):
         or (isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name))}
     return [a for a in defs if a.arg not in reads]
 
-def _unused_params(tree, params):
+def _unused_params(tree, params, rows, vrefs):
     "Yield `(fn, unused_args)` for unread defaulted parameters on non-stub module functions and methods."
     funcs = [(fn, cls) for fn,cls in _top_funcs(tree) if fn in params]
-    attached, vrefs = _attached_methods(tree), _val_refs(tree)
     patched = Counter(fn.name for fn,cls in funcs if cls is None and patch_targets(fn))
     for fn,cls in funcs:
         decs = [decor_id(d) for d in fn.decorator_list]
         if fn.name in _PROTO_DUNDERS or any(d in _SKIP_DECS or (d and d[0].isupper()) for d in decs): continue
         pt = patch_targets(fn) if cls is None else []
-        if (pt and patched[fn.name]>=2) or (cls is None and not pt and fn not in attached and fn.name in vrefs): continue
+        if (pt and patched[fn.name]>=2) or (cls is None and not rows[fn]['is_method'] and fn.name in vrefs): continue
         if unused := _fn_unused(fn, params[fn]): yield fn, unused
 
 def analyze(tree, rows, emit, bodies, params, *, examples=()):
     "Index unambiguous direct calls to module-level functions and compare their uses."
-    counts = Counter(_bindings(tree))
+    counts, refs, callbacks = _name_uses(tree)
     targets = {fn.name:fn for fn in tree.body if fn in bodies and counts[fn.name]==1}
-    refs = Counter(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
-    extra = _example_calls(examples, targets) if examples else {}
+    extra = _example_calls(examples, targets)
     edges, incoming, callers = defaultdict(dict), defaultdict(dict), defaultdict(set)
     for owner,body in [(tree, _local_nodes(tree.body)), *bodies.items()]:
         for call in body:
@@ -291,12 +289,12 @@ def analyze(tree, rows, emit, bodies, params, *, examples=()):
         row = rows[fn]
         row.update(callers=len(callers[fn]), callees=len(callees), call_sites=len(incoming[fn]),
             constant_options=0, unused_defaults=0, unused_parameters=0, data_clumps=0, repeated_discovery=0, repeated_dispatch=0)
-        if fn.name.startswith('_') and not fn.decorator_list and refs[fn.name]==len(incoming[fn]):
+        if fn.name.startswith('_') and not fn.decorator_list and len(refs[fn.name])==len(incoming[fn]):
             for rule,msg,nodes in _options(fn, bodies[fn], incoming[fn].values(), extra.get(fn, ())):
                 row['unused_defaults' if rule=='unused-default' else 'constant_options'] += len(nodes)
                 emit(rule, msg, fn, *nodes, *incoming[fn])
         _discovery(fn, edges, info, row, emit)
-    for fn,unused in _unused_params(tree, params):
+    for fn,unused in _unused_params(tree, params, rows, callbacks):
         rows[fn]['unused_parameters'] = len(unused)
         emit('unused-parameter', f"{fn.name}: {', '.join(a.arg for a in unused)} never read. Is it dropped or obsolete?", fn, *unused)
     _clumps(params, edges, rows, emit)

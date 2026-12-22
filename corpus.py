@@ -1,6 +1,8 @@
 """Record chkstyle observations in a local SQLite database, without importing the measured code.
 
-Pass an open sqlite3 connection to each function. For a new review, call snapshot(db, 'before', repos), make the edits, then call snapshot(db, 'after', repos). Use examples(db, compare(db, 'before', 'after')) for one row per original function or class. Use fresh snapshot names for later reviews.
+Pass an open sqlite3 connection. Start with snapshot(db, 'head', repos, head=True). Capture each later revision with a fresh name and call compare(db, before, after) on successive snapshots of the same checkouts.
+
+The training view and examples(db) use the original measurements for production functions and methods in 'head'. An edit or removal turns a zero into a one permanently. Score new code from the features view. Each method includes metrics for its enclosing class or single patch target in the same file and snapshot. A missing or ambiguous target leaves these columns null. Duplicate fragments count for every participant, even though chkstyle reports one diagnostic per group.
 
 The database contains private source. Review the owner/repo identifiers and the contents before sharing anything.
 """
@@ -11,18 +13,19 @@ from importlib.metadata import version
 from pathlib import Path
 
 import nlines
-from chkstyle import core, methods, review
+from chkstyle import core, review
 from fastcore.nbio import dict2nb
 from fastcore.pyparse import decor_id, patch_targets
 from fastgit import Git
-from fastws.core import _ws_entries
+from fastws import Workspace
 
 _here = Path(__file__).resolve().parent
 _features = 'start_line end_line is_private is_method has_docstring is_async decorators'.split()
 _cols = core._metric_columns() + _features
+_class_cols = 'split_score tcc lcom4 method_groups methods instance_methods fields accessors atfd cbo wmc behavioral_wmc'.split()
 _text = {'path', 'cell_id', 'kind', 'name', 'module'}
 _fields = ', '.join(f'{k} {"text" if k in _text else "numeric"}' for k in _cols)
-_rules = ', '.join(f"coalesce(max(f.rule='{r}'),0) as flag_{r.replace('-', '_')}" for r in core._SMELL_GROUP)
+_rules = ', '.join(f"coalesce(max(f.rule='{r}'),0) as flag_{r.replace('-', '_')}" for r in core._SMELL_GROUP if r!='duplicate-fragment')
 
 def _schema(db):
     db.executescript(f"""
@@ -33,10 +36,30 @@ def _schema(db):
     create table if not exists flags(snapshot, repo, path, cell_id, lineno, rule, metric_id integer);
     create index if not exists flagged on flags(metric_id);
     create table if not exists pairs(session, before_id integer, after_id integer, status, changed, reviewed, unique(session,before_id));
-    create view if not exists training as
-        select p.session, p.changed, m.id, m.repo, {','.join('m.'+k for k in _cols)}, count(f.rule) as n_flags, {_rules}
-        from pairs p join metrics m on m.id=p.before_id left join flags f on f.metric_id=m.id
-        where p.changed is not null group by p.session, p.before_id;
+    drop view if exists training;
+    drop view if exists features;
+    create view features as
+        with owners as (
+            select m.id, c.id as owner from metrics m join metrics c using(snapshot,repo,path)
+            where m.is_method and c.kind='class' and not c.test and not c.example
+              and (m.role=c.name or (m.cell_id=c.cell_id and m.start_line>c.start_line and m.end_line<=c.end_line
+                   and instr(m.name,c.name||'.')=1 and not instr(substr(m.name,length(c.name)+2),'.')))
+            group by m.id having count(*)=1
+        )
+        select m.id, m.snapshot, m.repo, {','.join(('c.' if k in _class_cols else 'm.')+k for k in _cols)},
+            count(f.rule) + m.duplicate_fragments as n_flags, m.duplicate_fragments>0 as flag_duplicate_fragment, {_rules}
+        from metrics m left join owners o on o.id=m.id left join metrics c on c.id=o.owner
+        left join flags f on f.metric_id=m.id and f.rule!='duplicate-fragment'
+        where m.kind='function' and not m.test and not m.example group by m.id;
+    create view training as
+        with recursive lineage(id,origin) as (
+            select id,id from features where snapshot='head'
+            union all
+            select after_id,origin from lineage join pairs on id=before_id where changed=0
+        )
+        select f.*, max(p.changed) as changed, max(p.reviewed) as reviewed
+        from lineage l join pairs p on p.before_id=l.id join features f on f.id=l.origin
+        group by f.id;
     """)
 
 def _capture(db, name, repos, head):
@@ -88,22 +111,19 @@ def _capture(db, name, repos, head):
                     if typ in ('file','code'): sources[filename,cid] = s.split('\n')
     _measure(db, name, scan.finish(), origins, sources)
 
-def _definition(node, lines, row, members):
+def _definition(node, lines, row):
     decs = node.decorator_list
     first = decs[0].lineno if decs else node.lineno
     code = '\n'.join(lines[first-1:node.end_lineno]).rstrip('\r\n')
     targets = patch_targets(node)
     role = ','.join(targets) or next((decor_id(d) for d in decs if decor_id(d) in ('property','setter','deleter')), '')
     row.update(start_line=first, end_line=node.end_lineno, is_private=node.name.startswith('_'),
-               is_method=node in members or bool(targets), has_docstring=ast.get_docstring(node) is not None,
+               has_docstring=ast.get_docstring(node) is not None,
                is_async=isinstance(node, ast.AsyncFunctionDef), decorators=len(decs))
     return role, hashlib.sha256(code.encode()).digest()
 
 def _measure(db, name, scan, origins, sources):
     nodes = {id(r):node for node,r in scan.rows.items()}
-    members = {fn for node in scan.rows if isinstance(node, ast.ClassDef) for fn in node.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    for node in scan.rows:
-        if isinstance(node, ast.Module): members.update(methods._attached_methods(node))
     sql = f"insert into metrics(snapshot, repo, {','.join(_cols)}, role, digest) values({','.join('?' for _ in range(len(_cols)+4))})"
     for orig in scan.records():
         file = orig['path']
@@ -111,7 +131,7 @@ def _measure(db, name, scan, origins, sources):
         row = dict(orig, path=path, cell_id=orig.get('cell_id') or '')
         role = digest = None
         if row['kind'] in ('function', 'class'):
-            role,digest = _definition(nodes[id(orig)], sources[file,row['cell_id']], row, members)
+            role,digest = _definition(nodes[id(orig)], sources[file,row['cell_id']], row)
         db.execute(sql, (name,repo,*(row.get(k) for k in _cols),role,digest))
     for issue in scan.issues:
         repo,path,ignore = origins[issue.path]
@@ -169,9 +189,9 @@ def compare(db, before, after):
             db.executemany('insert into pairs values(?,?,?,?,?,null)', ((session,*row) for row in _pairs(a[key],b[key])))
     return session
 
-def examples(db, session):
-    "Return labelled original functions and classes with features, including tests and examples marked as such."
-    rows = db.execute('select * from training where session=?', (session,))
+def examples(db):
+    "One row per production function or method in the original head snapshot, with its latest change label."
+    rows = db.execute('select * from training order by id')
     cols = [col[0] for col in rows.description]
     return [dict(zip(cols,row)) for row in rows]
 
@@ -214,8 +234,7 @@ def initial(db):
 
     Compare HEAD to the working tree with today's checker. Keep the original reports in frozen_metrics and frozen_flags. A frozen row links to HEAD when its location, name and basic structural metrics agree. This does not prove identical source.
     """
-    _,entries = _ws_entries(_here.parent)
-    repos = {name:path for name,path,_ in entries}
+    repos = Workspace(_here.parent).repos
     _schema(db)
     with db:
         _capture(db, 'head', repos, True)
