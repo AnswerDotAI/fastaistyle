@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from fastcore.basics import PrettyString, str2bool
+from fastcore.basics import PrettyString, partition, str2bool
 from fastcore.foundation import L
 from fastcore.meta import delegates
 from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, frontmatter_cells, is_export_call, mk_cell, nb_lang, prev_line, read_nb, write_nb
@@ -52,8 +52,10 @@ MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
 SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
 RISKY_FIX_RULES = {"unused-import"}
 SAFE_FIX_RULES = SUPPORTED_FIX_RULES - RISKY_FIX_RULES
-COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef,
-    ast.AsyncFunctionDef, ast.ClassDef)
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_DEFS = (*_FUNCS, ast.ClassDef)
+_SCOPES = (ast.Module, *_DEFS)
+COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, *_DEFS)
 
 _CATS = ("safe-fix", "risky-fix", "manual", "narrative")
 
@@ -298,13 +300,6 @@ def _filter_violations(issues: list[Issue], ignored: set[str]) -> list[Issue]:
     if ALL_RULES in ignored: return []
     return [i for i in issues if i.rule not in ignored]
 
-def _contains_multiline_str(node) -> bool:
-    "Check if node or any descendant is a multiline string."
-    for n in ast.walk(node):
-        if isinstance(n, ast.Constant) and ((isinstance(n.value, str) and "\n" in n.value) or (isinstance(n.value, bytes) and b"\n" in n.value)): return True
-        if isinstance(n, ast.JoinedStr) and any(isinstance(v, ast.Constant) and "\n" in str(v.value) for v in n.values): return True
-    return False
-
 def _max_subscript_depth(node, depth: int = 0) -> int:
     if node is None: return depth
     if isinstance(node, ast.Subscript):
@@ -359,10 +354,6 @@ def _import_name(alias, from_import: bool) -> str:
     "Bound name for an import alias."
     if alias.asname: return alias.asname
     return alias.name if from_import else alias.name.split(".", 1)[0]
-
-def _all_args(args) -> list:
-    "All arg nodes of a function, including vararg/kwarg."
-    return args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg]
 
 def _is_all_assign(node, name: str) -> bool:
     return (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
@@ -672,15 +663,13 @@ def _multiline_sig_issue(ctx: _SourceCtx, node) -> Issue | None:
     msg = _with_hint("inefficient multiline signature/header", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return ctx.issue("inefficient-multiline-signature", start, msg, seg_lines)
 
-def _same_expr(cand: str, orig_dump: str) -> bool:
+def _same_expr(cand: str, node) -> bool:
+    # A return accepts starred tuples such as *xs, Div(...) that eval mode rejects.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
-        try: return ast.dump(ast.parse(cand, mode="eval").body) == orig_dump
-        except SyntaxError:
-            try:
-                stmts = ast.parse(f"def _(): return {cand}").body[0].body
-                return len(stmts) == 1 and isinstance(stmts[0], ast.Return) and ast.dump(stmts[0].value) == orig_dump
-            except SyntaxError: return False
+        try: stmts = ast.parse(f"return {cand}").body
+        except SyntaxError: return False
+    return len(stmts) == 1 and ast.dump(stmts[0].value) == ast.dump(node)
 
 def _is_aligned_table(ctx: _SourceCtx, node) -> bool:
     if isinstance(node, ast.Dict): cells = [v for k, v in zip(node.keys, node.values) if k and v and k.lineno == v.lineno]
@@ -712,16 +701,16 @@ def _join_expr_lines(ctx, node) -> str | None:
 
     edits = (edit for left,right in pairwise(tokens) if (edit := gap_edit(left, right)))
     joined = replace_spans(ctx.src.text[start:end], edits)
-    if _same_expr(joined, ast.dump(node)): return joined
+    if _same_expr(joined, node): return joined
 
 def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges) -> Issue | None:
     "Issue for inefficient multiline expression."
-    if not node or getattr(node, "end_lineno", node.lineno) <= node.lineno: return None
-    if _contains_multiline_str(node) or _has_multiline_builder(ctx, node) or any(_is_aligned_table(ctx, n) for n in ast.walk(node)): return None
+    if node is None or node.lineno == node.end_lineno: return None
     if any(node.lineno <= e and s <= node.end_lineno for s, e in split_ranges): return None
     seg_lines = _segment_lines(ctx, node)
     indent = _first_line_indent(ctx.lines, node.lineno)
     if not _is_inefficient_multiline(seg_lines, indent, _node_has_comment(ctx, node)): return None
+    if any(_keep_layout(ctx, n) for n in ast.walk(node)): return None
     col = ctx.src.char_col(node.lineno, node.col_offset)
     repl = _join_expr_lines(ctx, node)
     if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
@@ -756,10 +745,11 @@ def _is_builder_seq(node) -> bool:
     n = sum(_is_pascal_call(e) for e in node.elts)
     return n >= 2 and n * 2 >= len(node.elts)
 
-def _trailing_closers(line: str, col: int) -> int:
-    n = 0
-    while col + n < len(line) and line[col + n] in ")]},": n += 1
-    return n
+def _builder_end(ctx, node):
+    "End column and number of trailing closers or commas to leave room for."
+    col = ctx.src.char_col(node.end_lineno, node.end_col_offset)
+    tail = ctx.lines[node.end_lineno-1][col:]
+    return col,len(tail) - len(tail.lstrip(")]},"))
 
 def _with_trail(items, trail):
     "Reserve one column for a comma or the final closer, plus any outer closers on the last item."
@@ -779,52 +769,48 @@ def _pack_kw_lines(kws: list[str], indent: int, trail: int) -> list[str]:
 def _format_builder_call(ctx, node, seg, line_indent, col, trail):
     "Format a matched builder, keeping children that fit or aren't nested builders as written."
     if "\n" not in seg and col + len(seg) + trail <= BUILDER_WIDTH: return seg
-    if node.keywords and max((a.lineno, a.col_offset) for a in node.args) > min((k.lineno, k.col_offset) for k in node.keywords):
-        return None
+    if node.keywords and ctx.src.span(node.args[-1]) > ctx.src.span(node.keywords[0]): return None
     child_indent = line_indent + 4
     def child(arg, extra):
         text = _get_source_segment(ctx, arg)
         if not _is_nested_builder(arg): return text
         return _format_builder_call(ctx, arg, text, child_indent, child_indent, extra)
 
-    pos = [child(arg, extra) for arg,extra in _with_trail(node.args, 0 if node.keywords else trail)]
-    if len(pos) == 1 and not node.keywords and "\n" not in (pos[0] or ""): return seg
-    if None in pos: return None
-    func_src = _get_source_segment(ctx, node.func)
+    items = [child(arg, extra) for arg,extra in _with_trail(node.args, 0 if node.keywords else trail)]
+    if len(items) == 1 and not node.keywords and "\n" not in (items[0] or ""): return seg
+    if None in items: return None
     kws = [_get_source_segment(ctx, kw) for kw in node.keywords]
-    items = pos + _pack_kw_lines(kws, child_indent, trail)
-    opener = f"{func_src}("
+    items.extend(_pack_kw_lines(kws, child_indent, trail))
+    opener = _get_source_segment(ctx, node.func) + "("
     if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (str, int, float)):
-        if "\n" not in pos[0] and col + len(opener) + len(pos[0]) + 1 <= BUILDER_WIDTH: opener += items.pop(0) + ","
+        if "\n" not in items[0] and col + len(opener) + len(items[0]) + 1 <= BUILDER_WIDTH: opener += items.pop(0) + ","
     sep = ctx.newline + " " * child_indent
     return opener + sep + ("," + sep).join(items) + ")"
 
-def _is_needed_multiline_builder(ctx: _SourceCtx, node) -> bool:
-    if not (_is_builder_call(node) or _is_builder_seq(node)) or getattr(node, "end_lineno", node.lineno) <= node.lineno: return False
-    if _contains_multiline_str(node): return True
-    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords: return _is_needed_multiline_builder(ctx, node.args[0])
-    seg_lines = _segment_lines(ctx, node)
-    if len(seg_lines) <= 1: return False
+def _keep_layout(ctx, node):
+    if isinstance(node, ast.Constant):
+        val = node.value
+        return (isinstance(val, str) and "\n" in val) or (isinstance(val, bytes) and b"\n" in val)
+    if _is_aligned_table(ctx, node): return True
+    if not (_is_builder_call(node) or _is_builder_seq(node)) or node.lineno == node.end_lineno: return False
+    # A single-child wrapper follows its child, which ast.walk visits separately.
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords: return False
     joined = _join_expr_lines(ctx, node)
     col = ctx.src.char_col(node.lineno, node.col_offset)
-    end_line = ctx.lines[node.end_lineno - 1]
-    trail = _trailing_closers(end_line, ctx.src.char_col(node.end_lineno, node.end_col_offset))
-    single_len = len(joined) if joined is not None else _combined_len(seg_lines, 0)
+    _,trail = _builder_end(ctx, node)
+    single_len = len(joined) if joined is not None else _combined_len(_segment_lines(ctx, node), 0)
     return col + single_len + trail > BUILDER_WIDTH
-
-def _has_multiline_builder(ctx: _SourceCtx, node) -> bool: return any(_is_needed_multiline_builder(ctx, n) for n in ast.walk(node))
 
 def _match_builder(ctx, node, parent, bad_indent_lines):
     "Return (line, optional safe edit) when changing this call's layout is useful."
     if not _is_nested_builder(node): return None
     lineno = node.func.end_lineno
     if lineno != node.end_lineno or lineno in bad_indent_lines: return None
+    end_col,trail = _builder_end(ctx, node)
+    if end_col + trail <= BUILDER_WIDTH: return None
     line = ctx.lines[lineno - 1]
     start,end,seg = _span_text(ctx, node)
     line_start = ctx.src.offsets[lineno - 1]
-    end_col = end - line_start
-    trail = _trailing_closers(line, end_col)
-    if end_col + trail <= BUILDER_WIDTH: return None
     indent = _line_indent(line)
     col = start - line_start if node.lineno == lineno else indent
     prefix = line[indent:col]
@@ -833,7 +819,7 @@ def _match_builder(ctx, node, parent, bad_indent_lines):
     if move: indent = col = indent + 4
     text = _format_builder_call(ctx, node, seg, indent, col, trail)
     if not text or (not move and text == seg): return None
-    if _node_has_comment(ctx, node) or not _same_expr(text, ast.dump(node)): return lineno, None
+    if _node_has_comment(ctx, node) or not _same_expr(text, node): return lineno, None
     if move:
         while start > line_start and ctx.src.text[start - 1] == " ": start -= 1
         text = f"{ctx.newline}{' ' * indent}{text}"
@@ -863,7 +849,6 @@ def _annotation_type(node):
 def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[Issue]:
     "Issues for an annotation node."
     issues = []
-    if node is None: return issues
     if getattr(node, "end_lineno", node.lineno) > node.lineno:
         seg_lines = _segment_lines(ctx, node)
         if _is_inefficient_multiline(seg_lines, _first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)):
@@ -1144,7 +1129,7 @@ def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite, skip_lines) -> 
 
 def _suite_items(node) -> list:
     "Suite owners for single-statement checks."
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): return [("def", node, node.body)]
+    if isinstance(node, _FUNCS): return [("def", node, node.body)]
     if isinstance(node, ast.If): return [("if", node, node.body), ("else", node, node.orelse)]
     if isinstance(node, (ast.For, ast.AsyncFor)): return [("for", node, node.body), ("else", node, node.orelse)]
     if isinstance(node, ast.While): return [("while", node, node.body), ("else", node, node.orelse)]
@@ -1194,18 +1179,14 @@ def _check_node(issues, ctx, node, split_ranges, builder_lines):
     if isinstance(node, ast.Dict): _append_issue(issues, _dict_issue(ctx, node))
     if isinstance(node, ast.AnnAssign):
         _append_issue(issues, _lhs_issue(ctx, node))
-        _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
         issues += _annotation_issues(ctx, node.annotation)
     if isinstance(node, ast.ImportFrom): _append_issue(issues, _from_import_issue(ctx, node))
-    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body and _is_docstring_stmt(node.body[0]):
+    if isinstance(node, _SCOPES) and node.body and _is_docstring_stmt(node.body[0]):
         _append_issue(issues, _docstring_issue(ctx, node.body[0]))
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        _append_issue(issues, _multiline_sig_issue(ctx, node))
-        if node.returns: issues += _annotation_issues(ctx, node.returns, check_nested=True)
-        for arg in _all_args(node.args):
-            if arg.annotation: issues += _annotation_issues(ctx, arg.annotation, check_nested=True)
-    if isinstance(node, ast.ClassDef): _append_issue(issues, _multiline_sig_issue(ctx, node))
-    if isinstance(node, (ast.Assign, ast.AugAssign, ast.Return)) or (isinstance(node, ast.Expr) and not _is_docstring_stmt(node)):
+    if isinstance(node, _DEFS): _append_issue(issues, _multiline_sig_issue(ctx, node))
+    if isinstance(node, _FUNCS) and node.returns: issues += _annotation_issues(ctx, node.returns, check_nested=True)
+    if isinstance(node, ast.arg) and node.annotation: issues += _annotation_issues(ctx, node.annotation, check_nested=True)
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr)) and not _is_docstring_stmt(node):
         _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
     for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite, builder_lines))
 
@@ -1221,7 +1202,7 @@ def fix_source(
     while changes<8:
         if notebook: issues = _cell_issues(_prepare_cell(source, path), align_closers)
         else: issues = source_issues(source, path, "unused-import" in selected, align_closers=align_closers)
-        edits = [issue.edit for issue in issues if issue.edit and issue.rule in selected]
+        edits = (issue.edit for issue in issues if issue.edit and issue.rule in selected)
         fixed = replace_spans(source, _disjoint_edits(edits))
         if fixed == source: break
         source, changes = fixed, changes + 1
@@ -1330,27 +1311,25 @@ def _first_non_export_import_cell_id(cells: list[dict]) -> str | None:
 
 def _check_notebook_unused_imports(cells: list[dict], path: str, issues: list[Issue]):
     "Check unused imports across exported notebook cells; a skipped cell still counts as a user of imports but gets no issues of its own."
-    export_cells = [c for c in cells if c["export"] and c["tree"]]
+    export_cells,examples = partition((c for c in cells if c["tree"]), lambda c:c["export"])
     if not export_cells: return
     export_tree = _cell_module(export_cells)
     imports = _unused_import_items(export_tree, path, _all_exports(export_tree))
     if not imports: return
     # Cell-local line numbers can coincide. Both modules contain the same import nodes.
     origins = {n:c for c in export_cells for n in ast.walk(c["tree"]) if isinstance(n, (ast.Import, ast.ImportFrom))}
-    examples = [c for c in cells if not c["export"] and c["tree"]]
     used = set()
     if examples:
         scopes = Checker(_cell_module(export_cells + examples), filename=path).deadScopes
         used = {(v.source, v.name) for s in scopes if isinstance(s, ModuleScope) for v in s.values() if isinstance(v, Importation) and v.used}
     target = _first_non_export_import_cell_id(examples)
-    move_hint = "move imports used only in non-exported cells into a non-exported imports cell"
-    if target: move_hint = f"move imports used only in non-exported cells to cell {target}"
+    dest = f"to cell {target}" if target else "into a non-exported imports cell"
+    move_hint = f"move imports used only in non-exported cells {dest}"
     for node,unused in imports:
         cell,lineno = origins[node],node.lineno
         if cell["skip"] or lineno in cell["suppressed"]: continue
         node_src = cell["lines"][lineno-1:node.end_lineno]
-        moved = [name for name in unused if (node, name) in used]
-        dead = [name for name in unused if name not in moved]
+        moved,dead = partition(unused, lambda name:(node, name) in used)
         if moved:
             msg = _with_hint(f"exported-cell import only used in non-exported cells: {', '.join(moved)}", move_hint)
             issues.append(Issue("exported-import-nonexport", cell["path"], lineno, msg, node_src, cell_id=cell["id"]))
@@ -1378,7 +1357,7 @@ def _docment_lines(tree) -> set[int]:
     "Lines whose trailing comments are docments: def headers and annotated assignments."
     lines = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): lines.update(range(node.lineno, node.body[0].lineno))
+        if isinstance(node, _FUNCS): lines.update(range(node.lineno, node.body[0].lineno))
         elif isinstance(node, ast.AnnAssign): lines.update(range(node.lineno, node.end_lineno + 1))
     return lines
 
@@ -1398,13 +1377,12 @@ def _narr_issue(cell, issues, rule, msg, hint, *, lineno=None, context_ids=()):
 
 def _statement_score(tree) -> int:
     "Score tiny functions as 1 total; otherwise definitions cost 3 and other statements 1."
-    scopes = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    docs = {n.body[0] for n in ast.walk(tree) if isinstance(n, scopes) and ast.get_docstring(n) is not None}
+    docs = {n.body[0] for n in ast.walk(tree) if isinstance(n, _SCOPES) and ast.get_docstring(n) is not None}
     stmts = {n for n in ast.walk(tree)
         if isinstance(n, ast.stmt) and not isinstance(n, (ast.Import, ast.ImportFrom)) and n not in docs}
-    score = sum(3 if isinstance(n, scopes[1:]) else 1 for n in stmts)
+    score = sum(3 if isinstance(n, _DEFS) else 1 for n in stmts)
     for n in stmts:
-        if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)): continue
+        if not isinstance(n, _FUNCS): continue
         body = [o for o in n.body if o in stmts]
         if len(body) == 1 and sum(isinstance(o, ast.stmt) for o in ast.walk(body[0])) == 1: score -= 3
     return score
@@ -1420,7 +1398,7 @@ def _def_weight(node) -> float:
     return 0.5 if priv and getattr(node, "end_lineno", node.lineno) == node.lineno and len(node.body) == 1 else 1
 
 def _check_cell_defs(c, body, issues):
-    defs = [d for d in body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    defs = [d for d in body if isinstance(d, _DEFS)]
     score, over = 0, None
     for d in defs:
         score += _def_weight(d)
