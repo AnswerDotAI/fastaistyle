@@ -15,7 +15,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from cognitive_complexity.utils.ast import has_recursive_calls, is_decorator, process_node_itself
 from fastcore.basics import PrettyString, str2bool
 from fastcore.foundation import L
 from fastcore.meta import delegates
@@ -29,9 +28,9 @@ from rgapi import fd
 
 __all__ = [
     "Issue", "Issues", "user_config", "load_config", "iter_py_files",
-    "source_issues", "source_metrics", "metrics", "fix_source", "check_source", "check_file", "fix_file",
+    "source_issues", "fix_source", "check_source", "check_file", "fix_file",
     "check_nb", "check_notebook", "fix_nb", "fix_notebook", "check_path", "fix_path",
-    "main", "cli", "METRIC_GROUPS", "SUPPORTED_FIX_RULES", "SAFE_FIX_RULES", "RISKY_FIX_RULES",
+    "main", "cli", "SUPPORTED_FIX_RULES", "SAFE_FIX_RULES", "RISKY_FIX_RULES",
 ]
 
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".venv", "venv", "dist", "build"}
@@ -49,8 +48,7 @@ STRING_PART_TYPES = {getattr(tokenize, n) for n in ("FSTRING_MIDDLE", "FSTRING_E
 _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | _FSTARTS | STRING_PART_TYPES
 NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
-MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN, MAX_LOOP_LINES = 24, 3, 20
-MAX_COGNITIVE_COMPLEXITY = 25
+MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
 SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
 RISKY_FIX_RULES = {"unused-import"}
 SAFE_FIX_RULES = SUPPORTED_FIX_RULES - RISKY_FIX_RULES
@@ -59,22 +57,7 @@ COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncW
 
 _CATS = ("safe-fix", "risky-fix", "manual", "narrative")
 
-METRIC_GROUPS = dict(
-    design=r'''split_score tcc lcom4 method_groups methods instance_methods fields accessors abstract own_attrs foreign_attrs max_foreign_attrs
-atfd cbo abstractness distance cycle_size munging accumulators constant_options unused_defaults unused_parameters data_clumps
-max_argument_helpers repeated_discovery repeated_dispatch duplicate_fragments'''.split(),
-    maintainability=r'''review_score maintainability_proxy complexity wmc behavioral_wmc nesting longest_loop lines statements returns parameters
-positional required abc assignments calls conditions distinct_operators distinct_operands operators operands vocabulary
-length volume difficulty effort estimated_bugs'''.split(),
-    risk="impact_score callers callees call_sites workspace_callers external_callers caller_repos fan_in fan_out instability".split())
-
-_SMELL_GROUP = {
-    **dict.fromkeys(r'''data-munging accumulator-loop constant-option unused-default unused-parameter data-clump repeated-discovery
-repeated-dispatch duplicate-fragment feature-envy disconnected-methods god-class data-class import-cycle package-cycle
-single-caller external-only workspace-unused-default workspace-constant-option uniform-input workspace-duplicate'''.split(), 'design'),
-    **dict.fromkeys("cognitive-complexity long-loop deep-nesting long-function long-parameter-list".split(), 'maintainability')}
-
-def _cat_str(counts): return ", ".join(f"{c}: {counts[c]}" for c in (*_CATS, *METRIC_GROUPS) if counts.get(c))
+def _cat_str(counts): return ", ".join(f"{c}: {counts[c]}" for c in _CATS if counts.get(c))
 
 def _view_group(grp, context, *, before: int = 0, after: int = 0, summary: bool = False,
     lnhashs: bool = False, nums: bool = True, maxlen: int = 180) -> str:
@@ -83,8 +66,8 @@ def _view_group(grp, context, *, before: int = 0, after: int = 0, summary: bool 
     if first.cell_id is None:
         if summary: return first.preview(maxlen)
         src = first._source if first._source is not None else _read_source(first.path)
-        span = first._evidence or (first.lineno, first.lineno + max(0, len(first.lines)-1))
-        lo,hi = max(1, min(span)-before), max(span)+after
+        end = first.lineno + max(0, len(first.lines)-1)
+        lo,hi = max(1, first.lineno-before), end+after
         return f"{first._head()}\n{view_lines(_split_source(src)[1], lo, hi, nums=nums, lnhashs=lnhashs)}"
     grp = sorted(grp, key=lambda i: i.lineno)
     heads = [i._head() for i in grp]
@@ -109,18 +92,12 @@ class Issue:
     context_ids: tuple[str, ...] = ()         # Related/preceding cell identifiers for cross-cell rules
     _nb: object = field(default=None, repr=False, compare=False)
     _source: str | None = field(default=None, repr=False, compare=False)
-    _evidence: dict[int, str] | None = field(default=None, repr=False, compare=False)
 
     @property
     def category(self) -> str:
         if self.rule in NB_NARRATIVE_RULES: return "narrative"
         if self.edit is None: return "manual"
         return "safe-fix" if self.rule in SAFE_FIX_RULES else "risky-fix" if self.rule in RISKY_FIX_RULES else "manual"
-
-    @property
-    def group(self):
-        "Review group of a smell, or None for an ordinary style issue."
-        return _SMELL_GROUP.get(self.rule)
 
     @property
     def loc(self) -> str: return f"{self.path}:cell[{self.cell_id}]" if self.cell_id else self.path
@@ -132,18 +109,13 @@ class Issue:
 
     def _head(self, show_rule=True) -> str:
         rule = f"[{self.rule}] " if show_rule else ""
-        if self.group: rule = f"[{self.group}] {rule}"
         return f"# {self.loc}:{self.lineno}: {rule}{self.msg}"
 
     def __repr__(self) -> str: return "\n".join([self._head(), *self.lines])
 
     def compact(self, show_rule=True) -> PrettyString:
-        "Show the CLI snippet, numbering contributing lines for design smells and abbreviating long excerpts."
-        lines = self.lines
-        if self._evidence:
-            width = max(map(len, self._evidence.values()))
-            lines = [f"{n:4d} {score:{width}} {line}" for (n,score),line in zip(self._evidence.items(), lines)]
-        lines = trunc_ctr(lines, 11, marker=lambda n: [f"... ({n} lines omitted)"])
+        "Show the CLI snippet, abbreviating long excerpts."
+        lines = trunc_ctr(self.lines, 11, marker=lambda n: [f"... ({n} lines omitted)"])
         return PrettyString("\n".join([self._head(show_rule), *lines]))
 
     @delegates(_view_group)
@@ -163,7 +135,7 @@ class Issues(L):
         "Compact preview rows plus category totals."
         out = [i.preview(self.maxlen if maxlen is None else maxlen) for i in (self if rows is None else self[:rows])]
         if rows is not None and len(self) > rows: out.append(f"…({len(self) - rows} more)")
-        out.append(f"{len(self)} issue(s) ({_cat_str(Counter(i.group or i.category for i in self))})" if self else "0 issues")
+        out.append(f"{len(self)} issue(s) ({_cat_str(Counter(i.category for i in self))})" if self else "0 issues")
         return PrettyString("\n".join(out))
 
     def __repr__(self) -> str: return str(self.show(rows=25))
@@ -175,7 +147,7 @@ class Issues(L):
         if not self: return PrettyString(f"0 {noun}s in {n_files} file(s)")
         by_cat, by_rule, by_group = Counter(), defaultdict(Counter), defaultdict(Counter)
         for i in self:
-            cat = i.group or i.category
+            cat = i.category
             by_cat[cat] += 1
             by_rule[i.rule][cat] += 1
             grp = roots.get(i.path, i.path) if self.multi_root else (os.path.relpath(i.path, r) if (r := roots.get(i.path)) and os.path.isdir(r) else i.path)
@@ -183,7 +155,7 @@ class Issues(L):
         out = [f"{len(self)} {noun}(s) in {len({i.path for i in self})}/{n_files} file(s) ({_cat_str(by_cat)})", "", "By rule:"]
         rw = max(len(r) for r in by_rule)
         out += [f"  {sum(rc.values()):4d}  {r:<{rw}}  [{next(iter(rc)) if len(rc) == 1 else _cat_str(rc)}]"
-            for r, rc in sorted(by_rule.items(), key=lambda kv: (_SMELL_GROUP.get(kv[0], ''), -sum(kv[1].values()), kv[0]))]
+            for r, rc in sorted(by_rule.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]
         if self.multi_root or n_files > 1:
             out += ["", "By path:" if self.multi_root else "By file:"]
             gw = max(len(g) for g in by_group)
@@ -202,8 +174,6 @@ class _SourceCtx:
     "Parsed source plus derived checker/fixer state."
     src: PySource; path: str; lines: list[str]; tree: ast.Module; newline: str
     tokens: list; comments: dict[int, str]; suppressed: set[int]; line_infos: dict; class_fields: set; tuple_closers: set
-    cell_id: str | None = None
-    nb: object = None
 
     def issue(self, rule: str, lineno: int, msg: str, lines=None, edit=None) -> Issue | None:
         if lineno in self.suppressed: return None
@@ -1184,119 +1154,6 @@ def _suite_items(node) -> list:
             ("except", handler, handler.body) for handler in node.handlers]
     return []
 
-def _local_nodes(nodes):
-    "Walk a statement list without descending into nested scopes."
-    for node in nodes:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)): continue
-        yield node
-        yield from _local_nodes(ast.iter_child_nodes(node))
-
-def _munges(node):
-    match node:
-        case ast.Subscript(slice=ast.Slice(lower=lo, upper=hi), ctx=ast.Load()): return lo is not None or hi is not None
-        case ast.Call(func=ast.Attribute(value=obj, attr=name)):
-            if name in {"split", "rsplit", "splitlines", "partition", "rpartition", "replace"}: return True
-            return isinstance(obj, ast.Name) and obj.id=="re" and name in {"match", "fullmatch", "search", "findall", "finditer", "sub", "subn"}
-    return False
-
-def _empty_list_name(stmt):
-    match stmt:
-        case ast.Assign(targets=[ast.Name(id=name)]) | ast.AnnAssign(target=ast.Name(id=name)):
-            match stmt.value:
-                case ast.List(elts=[]) | ast.Call(func=ast.Name(id="list"), args=[], keywords=[]): return name
-
-def _appends(node, name):
-    match node:
-        case ast.Call(func=ast.Attribute(value=ast.Name(id=target), attr="append")): return target == name
-    return False
-
-_LIST_MUTATIONS = {"append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse"}
-
-def _has_loop_exit(nodes, in_loop=False):
-    for n in nodes:
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)): continue
-        if isinstance(n, (ast.Return, ast.Raise)) or (isinstance(n, ast.Break) and not in_loop): return True
-        if _has_loop_exit(ast.iter_child_nodes(n), in_loop or isinstance(n, (ast.For, ast.AsyncFor, ast.While))): return True
-    return False
-
-def _root_name(node):
-    while isinstance(node, (ast.Attribute, ast.Subscript)): node = node.value
-    return node.id if isinstance(node, ast.Name) else None
-
-def _mutates_state(nodes, name):
-    assigned = set()
-    for n in nodes:
-        targets = (n.targets if isinstance(n, ast.Assign)
-            else (n.target,) if isinstance(n, (ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor))
-            else (n.optional_vars,) if isinstance(n, ast.withitem) and n.optional_vars else ())
-        for target in targets: assigned.update(x.id for x in ast.walk(target) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store))
-    assigned.discard(name)
-    for n in nodes:
-        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)): return True
-        if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)) and _root_name(n.value) not in assigned: return True
-        if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id not in assigned: return True
-    return False
-
-def _mutates_list(stmts, name):
-    for n in _local_nodes(stmts):
-        match n:
-            case ast.AugAssign(target=ast.Name(id=t)) if t == name: return True
-            case ast.Subscript(value=ast.Name(id=t), ctx=ast.Store() | ast.Del()) if t == name: return True
-            case ast.Call(func=ast.Attribute(value=ast.Name(id=t), attr=a)) if t == name and a in _LIST_MUTATIONS: return True
-    return False
-
-def _accumulator_calls(ctx, stmt, loop, rest):
-    if not isinstance(loop, (ast.For, ast.AsyncFor)) or loop.lineno in ctx.suppressed or not (name := _empty_list_name(stmt)): return None, []
-    nodes = list(_local_nodes(loop.body))
-    calls = [n for n in nodes if _appends(n, name) and n.lineno not in ctx.suppressed]
-    if not calls or _has_loop_exit(loop.body): return None, []
-    app_names = {n.func.value for n in nodes if _appends(n, name)}
-    if any(isinstance(n, ast.Name) and n.id == name and n not in app_names for n in nodes): return None, []
-    if _mutates_state(nodes, name) or _mutates_list(rest, name): return None, []
-    return name, calls
-
-def _complexity_points(fn):
-    points = defaultdict(list)
-    def visit(node, depth):
-        depth, cost, descend = process_node_itself(node, depth)
-        if cost: points[node.lineno].append(cost)
-        if descend:
-            for child in ast.iter_child_nodes(node): visit(child, depth)
-
-    scored = fn
-    while is_decorator(scored): scored = scored.body[0]
-    for stmt in scored.body: visit(stmt, 0)
-    if has_recursive_calls(scored): points[scored.lineno].append(1)
-    return points
-
-def _base_metrics(ctx, node, row, emit):
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        exprs = [n for n in _local_nodes(node.body) if _munges(n) and n.lineno not in ctx.suppressed]
-        row["munging"] = len(exprs)
-        if len(exprs)>=2:
-            msg = f"{node.name} has {len(exprs)} data-munging expressions. Could the producer supply structured data, or is there an existing parser?"
-            emit("data-munging", msg, node, *exprs)
-        points = _complexity_points(node)
-        score = row["complexity"] = sum(map(sum, points.values()))
-        if score > MAX_COGNITIVE_COMPLEXITY:
-            emit("cognitive-complexity", f"{node.name} has cognitive complexity {score} (limit {MAX_COGNITIVE_COMPLEXITY})", node, points=points)
-
-    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-        start, end = node.body[0].lineno, node.body[-1].end_lineno
-        body = [i for i in range(start, end+1) if (line := ctx.lines[i-1].strip()) and not line.startswith("#")]
-        row["longest_loop"] = max(row["longest_loop"], len(body))
-        if len(body)>MAX_LOOP_LINES:
-            kind = "while" if isinstance(node, ast.While) else "for"
-            msg = _with_hint(f"{kind} loop body has {len(body)} lines (limit {MAX_LOOP_LINES})", "factor per-item logic into a helper function")
-            emit("long-loop", msg, node, lines=body)
-    for _,body in ast.iter_fields(node):
-        if not (isinstance(body, list) and len(body)>=2 and isinstance(body[0], ast.stmt)): continue
-        for i,(stmt,loop) in enumerate(pairwise(body)):
-            name, calls = _accumulator_calls(ctx, stmt, loop, body[i+2:])
-            if not calls: continue
-            row["accumulators"] += 1
-            emit("accumulator-loop", f"Could a list comprehension build {name}, with a named helper for the per-item work?", stmt, loop, *calls)
-
 """## Checking and fixing
 
 Check or auto-fix Python source strings, `.py` files, and Jupyter notebooks.
@@ -1310,37 +1167,12 @@ def source_issues(
     skip_generated: bool = True,# Return `[]` for `# AUTOGENERATED!` fastship modules?
     notebook: bool = False,     # Apply notebook-cell exemptions (e.g. 2-statement display semicolons)?
     align_closers: bool = False,# Check indentation on standalone closing-bracket lines?
-    smells: bool = False,       # Report only design smells?
 ) -> list[Issue]:               # `Issue` objects carrying optional safe edits
     "Collect style `Issue` objects (with optional safe edits) from Python `source`."
-    ctx, issues = _parse_source(source, path, skip_generated)
-    if smells: return _review_source(ctx).issues
-    return issues if ctx is None else _ctx_issues(ctx, check_unused, notebook, align_closers)
-
-def _parse_source(source, path, skip_generated=True):
     src, lines = _split_source(source)
-    if (skip_generated and _is_generated(lines)) or _should_skip_file(lines): return None, []
-    return _source_ctx(str(path), src, lines)
-
-def _review_source(ctx):
-    from .review import Review
-    result = Review()
-    if ctx is not None: result.add([ctx], Path(ctx.path).stem)
-    return result.finish()
-
-def _metric_columns(group=None):
-    if group is not None and group not in METRIC_GROUPS: raise ValueError(f"Unknown metric group: {group}")
-    cols = METRIC_GROUPS[group] if group else [k for fields in METRIC_GROUPS.values() for k in fields]
-    return ['path','cell_id','lineno','kind','name','module','example','test',*cols]
-
-def _metric_rows(rows, group):
-    columns = _metric_columns(group)
-    return [{k:r[k] for k in columns if k in r} for r in rows]
-
-def source_metrics(source, path="source.py", *, group=None):
-    "Return feature rows for a Python source string. Select columns by group, retaining definitions below diagnostic thresholds."
-    ctx,_ = _parse_source(source, path)
-    return _metric_rows(_review_source(ctx).records(), group)
+    if (skip_generated and _is_generated(lines)) or _should_skip_file(lines): return []
+    ctx, issues = _source_ctx(str(path), src, lines)
+    return issues if ctx is None else _ctx_issues(ctx, check_unused, notebook, align_closers)
 
 def _ctx_issues(ctx, check_unused, notebook, align_closers):
     issues, split_ranges = _split_string_issues(ctx)
@@ -1775,7 +1607,7 @@ notebooks:
   Narrative rules (fastship notebooks with a `default_exp` cell, and index.ipynb) check
   that markdown prose accompanies the code; nb-narrative = false in config disables them all.
 
-Exit status is 1 for style violations. Design smells are advisory. Full rule list with examples: README.md.
+Exit status is 1 for style violations. Full rule list with examples: README.md.
 '''
 
 
@@ -1783,7 +1615,7 @@ Exit status is 1 for style violations. Design smells are advisory. Full rule lis
 
 def main(
     argv: list[str], # Argument vector including program name (e.g. `sys.argv`)
-) -> int:            # `0` when clean, disabled or reporting smells, `1` when violations remain
+) -> int:            # `0` when clean or disabled, `1` when violations remain
     "Parse CLI arguments, apply `--fix` if requested, print violations, and return exit status."
     import argparse
     parser = argparse.ArgumentParser(description="Check Python files and Jupyter notebooks for style violations",
@@ -1792,38 +1624,16 @@ def main(
     parser.add_argument("--skip-path", action="append", default=None, help="Path to skip (repeatable)")
     parser.add_argument("--skip-path-re", help="Regex to skip normalized paths (uses Python re.match)")
     parser.add_argument("--ignore", action="append", default=None, help="Rule id to ignore (repeatable or comma-separated)")
-    parser.add_argument("--smells", action="store_true", help="Only report smells (advisory, never applies fixes)")
-    parser.add_argument("--metrics", action="store_true", help="Write package, module, class and function metrics as CSV instead of checking or fixing")
-    parser.add_argument("--group", choices=METRIC_GROUPS, help="Select a group of metric columns or smell findings")
-    parser.add_argument("--workspace", metavar="DIR", help="Use the cached nlines index for workspace callers and cross-repo smells")
     parser.add_argument("--fix", action="store_true", help="Fix safe mechanical violations in place before checking (use --fix-rule for risky fixers)")
     parser.add_argument("--fix-rule", action="append", default=None, help="Rule id to fix (repeatable or comma-separated)")
     parser.add_argument("--show-rule", action="store_true", help="Show rule ids in violation output")
-    parser.add_argument("--summary", action="store_true", help="Print counts by category or group, rule, and file/path")
+    parser.add_argument("--summary", action="store_true", help="Print counts by category, rule, and file/path")
     parser.add_argument("--context", type=int, default=None, help="Show full offending cells/lines with N surrounding cells/lines")
     args = parser.parse_args(argv[1:])
-    if args.group and not (args.metrics or args.smells): parser.error("--group requires --metrics or --smells")
-    if args.workspace and not (args.metrics or args.smells): parser.error("--workspace requires --metrics or --smells")
-    try: return _run(args)
-    except (ImportError, FileNotFoundError) as e:
-        if not args.workspace: raise
-        parser.error(str(e))
-
-def _run(args):
-    if args.metrics:
-        import csv
-        rows = metrics(args.paths, group=args.group, workspace=args.workspace, skip_paths=args.skip_path, skip_path_re=args.skip_path_re)
-        if rows:
-            present = {k for row in rows for k in row}
-            fields = [k for k in _metric_columns() if k in present]
-            writer = csv.DictWriter(sys.stdout, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        return 0
     issues = _check_paths(args)
     if issues is None: return 0
     _print_issues(issues, args)
-    return 0 if args.smells else int(bool(issues))
+    return int(bool(issues))
 
 def _ignored_rules(cfg, data, cli_ignored):
     ignored = _rule_set(cfg.get("ignore")) | cli_ignored
@@ -1843,30 +1653,14 @@ def _groups(roots, skip_paths, skip_path_re):
         seen.update(paths)
         yield root, cfg_root, cfg, data, paths
 
-def _review(paths, workspace, *, smells=True):
-    from .review import Review
-    result = Review()
-    for path in paths: result.file(path)
-    return result.finish(workspace=workspace, smells=smells)
-
-def metrics(paths=".", *, group=None, workspace=None, skip_paths=None, skip_path_re=None):
-    "Feature rows for functions, classes, modules and packages. Select columns by group: design, maintainability or risk. The import graph spans all paths. Pass workspace to include production caller estimates from its nlines index."
-    roots = [str(p) for p in L(paths)]
-    files = (p for *_,paths in _groups(roots, skip_paths, skip_path_re) for p in paths)
-    rows = list(_review(files, workspace, smells=False).records())
-    return _metric_rows(rows, group)
-
 def _check_paths(args):
     "Check each path with its root's configuration. Return None when all roots are disabled."
-    all_issues, file_roots, ignores, enabled = [], {}, {}, False
+    all_issues, file_roots, enabled = [], {}, False
     cli_ignored = _rule_set(args.ignore)
     for root,cfg_root,cfg,data,paths in _groups(args.paths, args.skip_path, args.skip_path_re):
         enabled = True
         ignored = _ignored_rules(cfg, data, cli_ignored)
         file_roots.update(dict.fromkeys(paths, root.rstrip("/") or root))
-        if args.smells:
-            ignores.update(dict.fromkeys(paths, ignored))
-            continue
         narr_skips = _as_list(cfg.get("nb_narrative_skip"))
         fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg, ignored, cli_ignored)
         for path in paths:
@@ -1874,23 +1668,17 @@ def _check_paths(args):
             f_ign = ignored | NB_NARRATIVE_RULES if _path_matches(path, narr_skips, cfg_root) else ignored
             all_issues += _filter_violations(_check_path(path, "closing-bracket" in f_ign), f_ign)
     if not enabled: return None
-    if args.smells:
-        all_issues = [i for i in _review(file_roots, args.workspace).issues
-            if i.rule not in ignores[i.path] and (not args.group or i.group==args.group)]
-    return Issues(sorted(all_issues, key=lambda i: (i.group, i.loc, i.lineno, i.rule, i.msg)),
+    return Issues(sorted(all_issues, key=lambda i: (i.loc, i.lineno, i.rule, i.msg)),
         file_roots=file_roots, multi_root=len(args.paths) > 1 and any(os.path.isdir(p) for p in args.paths))
 
 def _print_issues(issues, args):
     if args.summary:
-        print(issues.summary("smell" if args.smells else "violation"))
+        print(issues.summary())
         return
     if args.context is not None:
         if issues: print(issues.view(args.context))
     else:
         for issue in issues: print(issue.compact(args.show_rule))
-    if args.smells:
-        print(f"found {len(issues)} potential smell(s)")
-        return
     print(f"found {len(issues)} potential violation(s)")
     if issues:
         print("Style guidance: fix violations in the spirit of the fast.ai style guide.")
