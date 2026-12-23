@@ -2,39 +2,18 @@
 
 <!-- do not remove -->
 
-## 0.0.31
-
-### Bug Fixes
-
-- Preserve notebook imports used by other cells and find overlooked duplicate code ([#49](https://github.com/AnswerDotAI/fastaistyle/pull/49)), thanks to [@jph00](https://github.com/jph00)
-
-
-## 0.0.30
+## 0.0.32
 
 ### New Features
 
-- Use Fastship's frontmatter rules when checking notebook prose ([#48](https://github.com/AnswerDotAI/fastaistyle/pull/48)), thanks to [@jph00](https://github.com/jph00)
-
-
-## 0.0.29
-
-### New Features
-
-- Add design smells, code metrics and workspace review ([#47](https://github.com/AnswerDotAI/fastaistyle/pull/47)), thanks to [@jph00](https://github.com/jph00)
-
-
-## 0.0.28
-
-### New Features
-
-- Add chkstyle --smells and make Python autofixes syntax-aware ([#46](https://github.com/AnswerDotAI/fastaistyle/pull/46)), thanks to [@jph00](https://github.com/jph00)
+- migration ([#50](https://github.com/AnswerDotAI/fastaistyle/issues/50))
 
 
 ## 0.0.27
 
 ### New Features
 
-- Use ipycore.transform.mask_lines for IPython syntax masking ([#45](https://github.com/AnswerDotAI/fastaistyle/pull/45)), thanks to [@jph00](https://github.com/jph00)
+- Use ipycore.transform.`mask_lines` for IPython syntax masking ([#45](https://github.com/AnswerDotAI/fastaistyle/pull/45)), thanks to [@jph00](https://github.com/jph00)
 
 
 ## 0.0.26
