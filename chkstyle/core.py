@@ -413,10 +413,8 @@ def _suppressed_lines(lines, comments):
             continue
         if "chkstyle: off" in comment: off = True
         if off: suppressed.add(lineno)
-        if "chkstyle: ignore" in comment:
-            if line.lstrip().startswith("#"): ignore_next = True
-            else: suppressed.add(lineno)
-        elif ignore_next and line.strip() and not line.lstrip().startswith("#"):
+        if "chkstyle: ignore" in comment: ignore_next = True
+        if ignore_next and (code := line.lstrip()) and not code.startswith("#"):
             suppressed.add(lineno)
             ignore_next = False
     return suppressed
