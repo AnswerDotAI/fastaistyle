@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.34
+
+### Bug Fixes
+
+- Preserve comments when simplifying nested type annotations ([#52](https://github.com/AnswerDotAI/fastaistyle/pull/52)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.33
 
 ### Bug Fixes
