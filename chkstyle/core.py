@@ -176,11 +176,14 @@ class _SourceCtx:
     "Parsed source plus derived checker/fixer state."
     src: PySource; path: str; lines: list[str]; tree: ast.Module; newline: str
     tokens: list; comments: dict[int, str]; suppressed: set[int]; line_infos: dict; class_fields: set; tuple_closers: set
+    issues: list[Issue] = field(default_factory=list)
 
-    def issue(self, rule: str, lineno: int, msg: str, lines=None, edit=None) -> Issue | None:
-        if lineno in self.suppressed: return None
+    def issue(self, rule: str, lineno: int, msg: str, lines=None, edit=None):
+        if lineno in self.suppressed: return
         if lines is None: lines = [self.lines[lineno-1]]
-        return Issue(rule, self.path, lineno, msg, lines, edit, _source=self.src.text)
+        self.issues.append(Issue(rule, self.path, lineno, msg, lines, edit, _source=self.src.text))
+
+    def issue_lines(self, rule): return {i.lineno for i in self.issues if i.rule==rule}
 
 _LIST_KEYS = ("skip_paths", "ignore", "fix", "nb_narrative_skip")
 
@@ -276,14 +279,6 @@ def _is_inefficient_multiline(seg_lines: list[str], indent: int, has_comment: bo
     total = _combined_len(seg_lines, indent)
     needed = math.ceil(total / WRAP_WIDTH)
     return needed < len(seg_lines)
-
-def _suite_len(lines: list[str], header_lineno: int | None, stmt_lineno: int | None) -> int | None:
-    if not header_lineno or not stmt_lineno: return None
-    if header_lineno < 1 or stmt_lineno < 1: return None
-    if header_lineno > len(lines) or stmt_lineno > len(lines): return None
-    first = lines[header_lineno - 1]
-    second = lines[stmt_lineno - 1]
-    return len(first.strip()) + 1 + len(second.strip()) + _line_indent(first)
 
 def _find_suite_header(lines: list[str], start: int, stop: int, keyword: str) -> int:
     if start < 1 or stop < 1 or start > len(lines): return stop
@@ -471,9 +466,6 @@ def _source_ctx(path: str, src: PySource, lines) -> tuple[_SourceCtx | None, lis
         _token_line_infos(tokens), _class_annassigns(tree), _tuple_closers(src, tree))
     return ctx, []
 
-def _append_issue(issues: list[Issue], issue: Issue | None):
-    if issue is not None: issues.append(issue)
-
 def _alias_src(alias) -> str: return alias.name if alias.asname is None else f"{alias.name} as {alias.asname}"
 
 def _from_import_src(node, names: list | None = None) -> str:
@@ -594,41 +586,41 @@ def _docstring_issue(ctx, stmt):
     if "\n" in doc:
         clean = inspect.cleandoc(doc)
         joins = [b.start+i for b in md_blocks(clean) if b.kind=="para" for i in range(1, len(b.lines))]
-        if not joins: return None
+        if not joins: return
         rule = "hard-wrapped-docstring"
         msg = _with_hint("hard-wrapped prose in docstring", "keep each prose paragraph on one line; use blank lines between paragraphs")
         repl = _unwrap_docstring_src(seg, doc, clean, joins)
     else:
-        if not re.match(r'^[ \t]*[rRuUbBfF]*"""', seg): return None
+        if not re.match(r'^[ \t]*[rRuUbBfF]*"""', seg): return
         rule = "single-line-docstring"
         msg = _with_hint("single-line docstring uses triple quotes", "use single quotes or double quotes for one-line docstrings")
         repl = repr(doc)
     edit = None if repl is None or _node_has_comment(ctx, stmt) else ((start,end), repl)
-    return ctx.issue(rule, stmt.lineno, msg, _snippet(seg), edit)
+    ctx.issue(rule, stmt.lineno, msg, _snippet(seg), edit)
 
-def _dict_issue(ctx: _SourceCtx, node) -> Issue | None:
+def _dict_issue(ctx: _SourceCtx, node):
     "Issue for dict literal that can be written as dict kwargs."
-    if len(node.keys) < 3 or not (keys := _dict_keyword_keys(node)) or _is_aligned_table(ctx, node): return None
+    if len(node.keys) < 3 or not (keys := _dict_keyword_keys(node)) or _is_aligned_table(ctx, node): return
     edit = None
     if not _node_has_comment(ctx, node):
         repl = _dict_fix_src(ctx, node, keys)
         if repl: edit = (ctx.src.span(node), repl)
     msg = _with_hint("dict literal with 3+ identifier keys", "prefer dict(a=a, b=b, c=c) when keys are identifiers")
-    return ctx.issue("dict-literal", node.lineno, msg, _segment_lines(ctx, node), edit)
+    ctx.issue("dict-literal", node.lineno, msg, _segment_lines(ctx, node), edit)
 
-def _lhs_issue(ctx: _SourceCtx, node) -> Issue | None:
+def _lhs_issue(ctx: _SourceCtx, node):
     "Issue for lhs assignment annotation."
-    if node in ctx.class_fields: return None
+    if node in ctx.class_fields: return
     edit = None
     if node.value is not None and not _node_has_comment(ctx, node):
         target, value = _get_source_segment(ctx, node.target), _get_source_segment(ctx, node.value)
         if target and value: edit = (ctx.src.span(node), f"{target.strip()} = {value.strip()}")
     msg = _with_hint("lhs assignment annotation", "move the type hint to function signatures; keep plain assignments in normal code")
-    return ctx.issue("lhs-assignment-annotation", node.lineno, msg, _segment_lines(ctx, node), edit)
+    ctx.issue("lhs-assignment-annotation", node.lineno, msg, _segment_lines(ctx, node), edit)
 
-def _from_import_issue(ctx: _SourceCtx, node) -> Issue | None:
+def _from_import_issue(ctx: _SourceCtx, node):
     "Issue for multi-line from import."
-    if node.lineno == node.end_lineno: return None
+    if node.lineno == node.end_lineno: return
     import_lines = _segment_lines(ctx, node)
     total_len = sum(len(line.strip()) for line in import_lines)
     edit = None
@@ -636,23 +628,23 @@ def _from_import_issue(ctx: _SourceCtx, node) -> Issue | None:
         repl = _from_import_src(node)
         if not _node_has_comment(ctx, node) and _first_line_indent(ctx.lines, node.lineno) + len(repl) <= COMBINE_WIDTH: edit = (ctx.src.span(node), repl)
         msg = _with_hint("multi-line from-import", "use a single-line import when it fits")
-        return ctx.issue("multi-line-from-import", node.lineno, msg, import_lines, edit)
-    if not _is_inefficient_multiline(import_lines, _first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)): return None
-    msg = _with_hint("inefficient multi-line from-import", "condense to fewer lines")
-    return ctx.issue("inefficient-multiline-from-import", node.lineno, msg, import_lines)
+        ctx.issue("multi-line-from-import", node.lineno, msg, import_lines, edit)
+    elif _is_inefficient_multiline(import_lines, _first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)):
+        msg = _with_hint("inefficient multi-line from-import", "condense to fewer lines")
+        ctx.issue("inefficient-multiline-from-import", node.lineno, msg, import_lines)
 
-def _multiline_sig_issue(ctx: _SourceCtx, node) -> Issue | None:
+def _multiline_sig_issue(ctx: _SourceCtx, node):
     "Issue for inefficient multiline signature/header."
-    if not node.body: return None
+    if not node.body: return
     start, body_start = node.lineno, node.body[0].lineno
-    if not start or not body_start or body_start <= start: return None
+    if not start or not body_start or body_start <= start: return
     end = next((i for i in range(start, body_start) if ctx.line_infos.get(i, {}).get("newline")), body_start - 1)
-    if end <= start: return None
+    if end <= start: return
     seg_lines = [ctx.lines[i - 1].rstrip("\n") for i in range(start, end + 1)]
-    if any(line.lstrip().startswith("@") for line in seg_lines[1:]): return None
-    if not _is_inefficient_multiline(seg_lines, _first_line_indent(ctx.lines, start), _span_has_comment(ctx, start, end)): return None
+    if any(line.lstrip().startswith("@") for line in seg_lines[1:]): return
+    if not _is_inefficient_multiline(seg_lines, _first_line_indent(ctx.lines, start), _span_has_comment(ctx, start, end)): return
     msg = _with_hint("inefficient multiline signature/header", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
-    return ctx.issue("inefficient-multiline-signature", start, msg, seg_lines)
+    ctx.issue("inefficient-multiline-signature", start, msg, seg_lines)
 
 def _same_expr(cand: str, node) -> bool:
     # A return accepts starred tuples such as *xs, Div(...) that eval mode rejects.
@@ -694,22 +686,22 @@ def _join_expr_lines(ctx, node) -> str | None:
     joined = replace_spans(ctx.src.text[start:end], edits)
     if _same_expr(joined, node): return joined
 
-def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges) -> Issue | None:
+def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges):
     "Issue for inefficient multiline expression."
-    if node is None or node.lineno == node.end_lineno: return None
-    if any(node.lineno <= e and s <= node.end_lineno for s, e in split_ranges): return None
+    if node is None or node.lineno == node.end_lineno: return
+    if any(node.lineno <= e and s <= node.end_lineno for s, e in split_ranges): return
     seg_lines = _segment_lines(ctx, node)
     indent = _first_line_indent(ctx.lines, node.lineno)
-    if not _is_inefficient_multiline(seg_lines, indent, _node_has_comment(ctx, node)): return None
-    if any(_keep_layout(ctx, n) for n in ast.walk(node)): return None
+    if not _is_inefficient_multiline(seg_lines, indent, _node_has_comment(ctx, node)): return
+    if any(_keep_layout(ctx, n) for n in ast.walk(node)): return
     col = ctx.src.char_col(node.lineno, node.col_offset)
     repl = _join_expr_lines(ctx, node)
     if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
     if repl and col + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, col, indent, ctx.newline)
-    if repl and repl.count("\n") + 1 >= len(seg_lines): return None
+    if repl and repl.count("\n") + 1 >= len(seg_lines): return
     edit = (ctx.src.span(node), repl) if repl else None
     msg = _with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
-    return ctx.issue("inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
+    ctx.issue("inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
 
 def _is_pascal_call(node) -> bool:
     if not isinstance(node, ast.Call): return False
@@ -814,20 +806,18 @@ def _match_builder(ctx, node, parent, bad_indent_lines):
         text = f"{ctx.newline}{' ' * indent}{text}"
     return lineno, ((start,end), text)
 
-def _builder_call_issues(ctx: _SourceCtx, bad_indent_lines) -> list[Issue]:
+def _builder_call_issues(ctx: _SourceCtx, bad_indent_lines):
     "Issues (with safe edits) for long single-line nested PascalCase builder calls."
-    issues = []
     msg = _with_hint(f"nested builder call >{BUILDER_WIDTH} chars on one line",
         "break nested PascalCase builders across lines with one positional child per line and combined closing `)`")
     def walk(node, parent=None):
         match = _match_builder(ctx, node, parent, bad_indent_lines)
         if match is not None:
             lineno, edit = match
-            _append_issue(issues, ctx.issue("nested-builder-call", lineno, msg, edit=edit))
+            ctx.issue("nested-builder-call", lineno, msg, edit=edit)
             return
         for child in ast.iter_child_nodes(node): walk(child, node)
     walk(ctx.tree)
-    return issues
 
 def _annotation_type(node):
     match node:
@@ -835,26 +825,23 @@ def _annotation_type(node):
             return _annotation_type(typ)
     return node
 
-def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[Issue]:
+def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False):
     "Issues for an annotation node."
-    issues = []
     if getattr(node, "end_lineno", node.lineno) > node.lineno:
         seg_lines = _segment_lines(ctx, node)
         if _is_inefficient_multiline(seg_lines, _first_line_indent(ctx.lines, node.lineno), _node_has_comment(ctx, node)):
             msg = _with_hint("inefficient multiline annotation", "condense to fewer lines or extract part of the type into a named alias")
-            _append_issue(issues, ctx.issue("inefficient-multiline-annotation", node.lineno, msg, seg_lines))
-    if not check_nested: return issues
+            ctx.issue("inefficient-multiline-annotation", node.lineno, msg, seg_lines)
+    if not check_nested: return
     node = _annotation_type(node)
     depth = _max_subscript_depth(node)
     if depth >= 2:
         msg = _with_hint(f"nested generics depth {depth}", "simplify or alias nested parts; less precise is fine if still correct")
         edit = _simplify_annotation(ctx, node)
-        _append_issue(issues, ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node), edit))
-    return issues
+        ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node), edit)
 
-def _unused_import_issues(ctx: _SourceCtx) -> list[Issue]:
+def _unused_import_issues(ctx: _SourceCtx):
     "Issues for unused imports."
-    issues = []
     for node,unused in _unused_import_items(ctx.tree, ctx.path):
         start,end,seg = _span_text(ctx, node)
         edit = None
@@ -865,12 +852,11 @@ def _unused_import_issues(ctx: _SourceCtx) -> list[Issue]:
                 edit = (start,end), repl
             else: edit = _line_span(ctx, node.lineno), ""
         msg = _with_hint(f"unused import: {', '.join(unused)}", UNUSED_IMPORT_HINT)
-        _append_issue(issues, ctx.issue("unused-import", node.lineno, msg, _snippet(seg), edit))
-    return issues
+        ctx.issue("unused-import", node.lineno, msg, _snippet(seg), edit)
 
-def _short_import_issues(ctx: _SourceCtx) -> list[Issue]:
+def _short_import_issues(ctx: _SourceCtx):
     "Issues for consecutive short imports."
-    issues, run = [], []
+    run = []
     def combined(nodes): return _import_src(n.names[0] for n in nodes)
     def flush():
         if len(run)<2: return
@@ -878,7 +864,7 @@ def _short_import_issues(ctx: _SourceCtx) -> list[Issue]:
         span = ctx.src.span(first)[0],ctx.src.span(last)[1]
         msg = _with_hint("consecutive short imports", "combine consecutive short imports onto one line: `import a, b`")
         lines = ctx.lines[first.lineno-1:last.lineno]
-        _append_issue(issues, ctx.issue("consecutive-short-imports", first.lineno, msg, lines, (span, combined(run))))
+        ctx.issue("consecutive-short-imports", first.lineno, msg, lines, (span, combined(run)))
 
     imports = (n for n in ast.walk(ctx.tree) if isinstance(n, ast.Import) and n.lineno not in ctx.suppressed and _is_short_single_import(ctx, n))
     for node in sorted(imports, key=lambda n: n.lineno):
@@ -888,7 +874,6 @@ def _short_import_issues(ctx: _SourceCtx) -> list[Issue]:
             run = []
         run.append(node)
     flush()
-    return issues
 
 def _tuple_closers(src, tree):
     "Closing tokens whose preceding comma creates a tuple: (key,) and d[key,]."
@@ -929,15 +914,15 @@ def _split_string_runs(tokens):
         commented = False
         prev_ln = start.start[0] if kind == tokenize.COMMENT or (kind == tokenize.OP and start.string == "(") else None
 
-def _split_string_issues(ctx: _SourceCtx) -> tuple[list, list]:
+def _split_string_issues(ctx: _SourceCtx) -> list:
     "Issues for multiline implicitly concatenated string literals (check-only), plus string line ranges."
-    issues, ranges = [], []
+    ranges = []
     for lineno, end_line, prev_ln, commented in _split_string_runs(ctx.tokens):
         ranges.append((lineno, end_line))
         if commented or prev_ln in ctx.suppressed: continue
         msg = _with_hint("split string literal", "join into one string literal, or use a triple-quoted string if multiline")
-        _append_issue(issues, ctx.issue("split-string-literal", lineno, msg, ctx.lines[lineno - 1:end_line]))
-    return issues, ranges
+        ctx.issue("split-string-literal", lineno, msg, ctx.lines[lineno - 1:end_line])
+    return ranges
 
 def _fstr_seg_reason(seg: str, fqs: list[str]) -> str | None:
     if not fqs: return None
@@ -975,15 +960,15 @@ class _FString:
         elif op == "{": self.fields.append(_ReplacementField(tok.start[0], offsets[tok.end[0] - 1] + tok.end[1]))
         elif op == "}" and self.fields: self.fields.pop()
 
-def _py312_string_issues(ctx: _SourceCtx) -> list[Issue]:
+def _py312_string_issues(ctx: _SourceCtx):
     "Flag Python 3.12+ (PEP 701) f-string expressions and Python 3.14+ t-strings."
-    if not _FSTART: return []
-    issues, strings, seen = [], [], set()
+    if not _FSTART: return
+    strings, seen = [], set()
     def add(lineno, reason):
         if lineno in seen: return
         seen.add(lineno)
         msg = _with_hint(f"Python 3.12+ string syntax ({reason})", "use distinct quotes or bind the expression before the string for Python <3.12 compatibility")
-        _append_issue(issues, ctx.issue("py312-string", lineno, msg))
+        ctx.issue("py312-string", lineno, msg)
     for tok in ctx.tokens:
         tt, ts, srow = tok.type, tok.string, tok.start[0]
         if tt in _FSTARTS:
@@ -995,7 +980,6 @@ def _py312_string_issues(ctx: _SourceCtx) -> list[Issue]:
         elif tt == tokenize.OP and (expr := strings[-1].consume_op(tok, ctx.src.offsets)):
             seg = ctx.src.text[expr.start:ctx.src.offsets[srow - 1] + tok.start[1]]
             if reason := _fstr_seg_reason(seg, [s.quote for s in strings if s.quote]): add(expr.lineno, reason)
-    return issues
 
 def _is_standalone_closer(ctx: _SourceCtx, lineno: int, info: dict) -> bool:
     toks = info["tokens"]
@@ -1003,9 +987,8 @@ def _is_standalone_closer(ctx: _SourceCtx, lineno: int, info: dict) -> bool:
     if not (toks[0].type == tokenize.OP and toks[0].string in ")]}"): return False
     return all(t.type == tokenize.OP and t.string in ")]}," for t in toks) and ctx.lines[lineno - 1].strip() == "".join(t.string for t in toks)
 
-def _standalone_closer_issues(ctx: _SourceCtx) -> list[Issue]:
+def _standalone_closer_issues(ctx: _SourceCtx):
     "Issues for closing brackets on their own line."
-    issues = []
     for lineno, info in sorted(ctx.line_infos.items()):
         if not _is_standalone_closer(ctx, lineno, info): continue
         closers = "".join(t.string for t in info["tokens"])
@@ -1015,8 +998,7 @@ def _standalone_closer_issues(ctx: _SourceCtx) -> list[Issue]:
         joined = f"{prev}{closers}{_line_ending(ctx.src.lines[lineno - 1])}"
         edit = None if _span_has_comment(ctx, lineno - 1) or prev.endswith("\\") else (span, joined)
         msg = _with_hint("closing bracket on its own line", "move `)`, `]`, or `}` to the end of the previous content line")
-        _append_issue(issues, ctx.issue("closing-bracket", lineno, msg, edit=edit))
-    return issues
+        ctx.issue("closing-bracket", lineno, msg, edit=edit)
 
 def _leading_comment_start(ctx: _SourceCtx, lineno: int, opener_ln: int, cur: int) -> int:
     first_ln = lineno
@@ -1026,11 +1008,11 @@ def _leading_comment_start(ctx: _SourceCtx, lineno: int, opener_ln: int, cur: in
         first_ln -= 1
     return first_ln
 
-def _continuation_indent_issue(ctx: _SourceCtx, lineno: int, info: dict, align_closers: bool) -> Issue | None:
-    if not info["stack"] or not info["tokens"] or (not align_closers and _is_standalone_closer(ctx, lineno, info)): return None
+def _continuation_indent_issue(ctx: _SourceCtx, lineno: int, info: dict, align_closers: bool):
+    if not info["stack"] or not info["tokens"] or (not align_closers and _is_standalone_closer(ctx, lineno, info)): return
     toks = info["tokens"]
     first = toks[0]
-    if info["in_str"] or first.type in STRING_PART_TYPES or first.start[1] != _line_indent(ctx.lines[lineno - 1]): return None
+    if info["in_str"] or first.type in STRING_PART_TYPES or first.start[1] != _line_indent(ctx.lines[lineno - 1]): return
     is_closer = first.type == tokenize.OP and first.string in ")]}"
     if is_closer:
         stop = next((i for i, t in enumerate(toks) if not (t.type == tokenize.OP and t.string in ")]},")), len(toks))
@@ -1040,26 +1022,17 @@ def _continuation_indent_issue(ctx: _SourceCtx, lineno: int, info: dict, align_c
         opener_ln = info["stack"][-1]
         expected, hint = _first_line_indent(ctx.lines, opener_ln) + 4, "indent continuation lines exactly 4 spaces beyond the line that opened the block"
     cur = _line_indent(ctx.lines[lineno - 1])
-    if cur == expected: return None
+    if cur == expected: return
     first_ln = lineno if is_closer else _leading_comment_start(ctx, lineno, opener_ln, cur)
     span = _line_span(ctx, first_ln, lineno)
     repl = "".join(" " * expected + ctx.lines[r - 1].lstrip() + _line_ending(ctx.src.lines[r - 1]) for r in range(first_ln, lineno + 1))
-    return ctx.issue("continuation-indent", lineno, _with_hint("continuation line indent", hint), edit=(span, repl))
+    ctx.issue("continuation-indent", lineno, _with_hint("continuation line indent", hint), edit=(span, repl))
 
-def _continuation_indent_issues(ctx: _SourceCtx, align_closers: bool) -> list[Issue]:
-    "Issues for continuation indentation."
-    issues = []
-    for lineno, info in sorted(ctx.line_infos.items()):
-        _append_issue(issues, _continuation_indent_issue(ctx, lineno, info, align_closers))
-    return issues
-
-def _line_length_issues(ctx: _SourceCtx) -> list[Issue]:
-    issues = []
+def _line_length_issues(ctx: _SourceCtx):
     hint = "wrap at a natural boundary (args/operators); if reformatted literals got taller, avoid lonely `dict(`/`{` lines"
     for lineno, width in enumerate(_code_widths(ctx.lines, ctx.tokens), 1):
         if width <= MAX_LINE_LEN: continue
-        _append_issue(issues, ctx.issue("line-too-long", lineno, _with_hint(f"line >{MAX_LINE_LEN} chars", hint)))
-    return issues
+        ctx.issue("line-too-long", lineno, _with_hint(f"line >{MAX_LINE_LEN} chars", hint))
 
 def _statement_pairs(node):
     for _,body in ast.iter_fields(node):
@@ -1077,43 +1050,40 @@ def _semicolon_edit(ctx, lineno, stmts):
     gaps = (((a-start,b-start), sep) for (_,a),(b,_) in pairwise(map(ctx.src.span, stmts)))
     return (start,end), replace_spans(line, gaps)
 
-def _semicolon_issues(ctx: _SourceCtx, notebook: bool) -> list[Issue]:
+def _semicolon_issues(ctx: _SourceCtx, notebook: bool):
     "Sibling statements meeting on one line have a semicolon between them."
     lines = {}
     for owner in ast.walk(ctx.tree):
         for left,right in _statement_pairs(owner):
             if left.end_lineno == right.lineno: lines.setdefault((right.lineno,owner), [left]).append(right)
-    issues = []
     msg = _with_hint("semicolon statement separator", "split into separate statements on separate lines")
     for (lineno,owner),stmts in sorted(lines.items()):
         if notebook and owner is ctx.tree and _nb_display_semicolon_line(stmts): continue
         if isinstance(owner, ast.ClassDef) and (owner.lineno==lineno or all(s in ctx.class_fields for s in stmts)): continue
         edit = _semicolon_edit(ctx, lineno, stmts)
-        _append_issue(issues, ctx.issue("semicolon", lineno, msg, edit=edit))
-    return issues
+        ctx.issue("semicolon", lineno, msg, edit=edit)
 
-def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite, skip_lines) -> Issue | None:
+def _suite_issue(ctx: _SourceCtx, parent_kind: str, node, suite, skip_lines):
     "Issue (with edit when safe) for a single-statement suite."
-    if not suite or len(suite) != 1: return None
+    if len(suite) != 1: return
     stmt = suite[0]
-    if _is_docstring_stmt(stmt) or isinstance(stmt, COMPOUND_NODES): return None
-    if parent_kind == "else" and isinstance(node, ast.If) and isinstance(stmt, ast.If): return None
-    if getattr(stmt, "end_lineno", stmt.lineno) > stmt.lineno or stmt.lineno in skip_lines: return None
+    if _is_docstring_stmt(stmt) or isinstance(stmt, COMPOUND_NODES): return
+    if getattr(stmt, "end_lineno", stmt.lineno) > stmt.lineno or stmt.lineno in skip_lines: return
     header_lineno = getattr(node, "lineno", stmt.lineno)
     if parent_kind in ("else", "finally"): header_lineno = _find_suite_header(ctx.lines, stmt.lineno, header_lineno, parent_kind)
-    if stmt.lineno <= header_lineno: return None
-    if _span_has_comment(ctx, header_lineno, stmt.lineno): return None
+    if stmt.lineno <= header_lineno: return
+    if _span_has_comment(ctx, header_lineno, stmt.lineno): return
     info = ctx.line_infos.get(header_lineno)
-    if not info or not info["newline"] or not info["tokens"] or info["tokens"][-1].string != ":": return None
-    total_len = _suite_len(ctx.lines, header_lineno, stmt.lineno)
-    if total_len is None or total_len > COMBINE_WIDTH: return None
+    if not info or not info["newline"] or not info["tokens"] or info["tokens"][-1].string != ":": return
     header_line, body_line = ctx.lines[header_lineno - 1], ctx.lines[stmt.lineno - 1]
+    joined = f"{header_line.rstrip()} {body_line.strip()}"
+    if len(joined) > COMBINE_WIDTH: return
     edit = None
     if stmt.lineno == header_lineno + 1:
         span = _line_span(ctx, header_lineno, stmt.lineno)
-        edit = span, f"{header_line.rstrip()} {body_line.strip()}{_line_ending(ctx.src.lines[stmt.lineno - 1])}"
+        edit = span, joined + _line_ending(ctx.src.lines[stmt.lineno - 1])
     msg = _with_hint(f"{parent_kind} single-statement body not one-liner", "put the simple body statement on the header line if it still reads clearly")
-    return ctx.issue("single-statement-body", header_lineno, msg, [header_line, body_line], edit)
+    ctx.issue("single-statement-body", header_lineno, msg, [header_line, body_line], edit)
 
 def _suite_items(node) -> list:
     "Suite owners for single-statement checks."
@@ -1148,35 +1118,33 @@ def source_issues(
     return issues if ctx is None else _ctx_issues(ctx, check_unused, notebook, align_closers)
 
 def _ctx_issues(ctx, check_unused, notebook, align_closers):
-    issues, split_ranges = _split_string_issues(ctx)
-    issues += _py312_string_issues(ctx)
-    if check_unused: issues += _unused_import_issues(ctx)
-    issues += _short_import_issues(ctx)
-    issues += _standalone_closer_issues(ctx)
-    cont_issues = _continuation_indent_issues(ctx, align_closers)
-    issues += cont_issues
-    issues += _line_length_issues(ctx)
-    issues += _semicolon_issues(ctx, notebook)
-    builder_issues = _builder_call_issues(ctx, {i.lineno for i in cont_issues})
-    issues += builder_issues
-    builder_lines = {i.lineno for i in builder_issues}
-    for node in ast.walk(ctx.tree): _check_node(issues, ctx, node, split_ranges, builder_lines)
-    return issues
+    split_ranges = _split_string_issues(ctx)
+    _py312_string_issues(ctx)
+    if check_unused: _unused_import_issues(ctx)
+    _short_import_issues(ctx)
+    _standalone_closer_issues(ctx)
+    for lineno, info in sorted(ctx.line_infos.items()): _continuation_indent_issue(ctx, lineno, info, align_closers)
+    _line_length_issues(ctx)
+    _semicolon_issues(ctx, notebook)
+    _builder_call_issues(ctx, ctx.issue_lines("continuation-indent"))
+    builder_lines = ctx.issue_lines("nested-builder-call")
+    for node in ast.walk(ctx.tree): _check_node(ctx, node, split_ranges, builder_lines)
+    return ctx.issues
 
-def _check_node(issues, ctx, node, split_ranges, builder_lines):
-    if isinstance(node, ast.Dict): _append_issue(issues, _dict_issue(ctx, node))
+def _check_node(ctx, node, split_ranges, builder_lines):
+    if isinstance(node, ast.Dict): _dict_issue(ctx, node)
     if isinstance(node, ast.AnnAssign):
-        _append_issue(issues, _lhs_issue(ctx, node))
-        issues += _annotation_issues(ctx, node.annotation)
-    if isinstance(node, ast.ImportFrom): _append_issue(issues, _from_import_issue(ctx, node))
+        _lhs_issue(ctx, node)
+        _annotation_issues(ctx, node.annotation)
+    if isinstance(node, ast.ImportFrom): _from_import_issue(ctx, node)
     if isinstance(node, _SCOPES) and node.body and _is_docstring_stmt(node.body[0]):
-        _append_issue(issues, _docstring_issue(ctx, node.body[0]))
-    if isinstance(node, _DEFS): _append_issue(issues, _multiline_sig_issue(ctx, node))
-    if isinstance(node, _FUNCS) and node.returns: issues += _annotation_issues(ctx, node.returns, check_nested=True)
-    if isinstance(node, ast.arg) and node.annotation: issues += _annotation_issues(ctx, node.annotation, check_nested=True)
+        _docstring_issue(ctx, node.body[0])
+    if isinstance(node, _DEFS): _multiline_sig_issue(ctx, node)
+    if isinstance(node, _FUNCS) and node.returns: _annotation_issues(ctx, node.returns, check_nested=True)
+    if isinstance(node, ast.arg) and node.annotation: _annotation_issues(ctx, node.annotation, check_nested=True)
     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr)) and not _is_docstring_stmt(node):
-        _append_issue(issues, _multiline_expr_issue(ctx, node.value, split_ranges))
-    for kind,owner,suite in _suite_items(node): _append_issue(issues, _suite_issue(ctx, kind, owner, suite, builder_lines))
+        _multiline_expr_issue(ctx, node.value, split_ranges)
+    for kind,owner,suite in _suite_items(node): _suite_issue(ctx, kind, owner, suite, builder_lines)
 
 def fix_source(
     source: str,         # Python source string
