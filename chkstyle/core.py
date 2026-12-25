@@ -300,13 +300,9 @@ def _filter_violations(issues: list[Issue], ignored: set[str]) -> list[Issue]:
     if ALL_RULES in ignored: return []
     return [i for i in issues if i.rule not in ignored]
 
-def _max_subscript_depth(node, depth: int = 0) -> int:
-    if node is None: return depth
-    if isinstance(node, ast.Subscript):
-        depth += 1
-        return max(depth, _max_subscript_depth(node.value, depth), _max_subscript_depth(node.slice, depth))
-    depths = [_max_subscript_depth(child, depth) for child in ast.iter_child_nodes(node)]
-    return max(depths) if depths else depth
+def _max_subscript_depth(node):
+    deepest = max(map(_max_subscript_depth, ast.iter_child_nodes(node)), default=0)
+    return deepest + isinstance(node, ast.Subscript)
 
 def _class_annassigns(tree) -> set:
     "Annotated assignments in class bodies. These declare fields, so the lhs annotation rule leaves them alone."
@@ -555,24 +551,21 @@ def _dict_fix_src(ctx, node, keys) -> str | None:
 _UNBARE_TYPING = {"Annotated", "ClassVar", "Concatenate", "Final", "Literal", "NotRequired",
     "Optional", "ReadOnly", "Required", "TypeGuard", "TypeIs", "Union", "Unpack"}
 
-def _simplify_annotation(node, depth: int = 0):
-    "Remove nested generic levels beyond depth 1, returning `None` if stripping would produce an invalid bare typing form."
-    if isinstance(node, ast.Subscript):
-        if depth >= 1:
-            if (getattr(node.value, "id", None) or getattr(node.value, "attr", None)) in _UNBARE_TYPING: return None
-            return _simplify_annotation(node.value, depth)
-        val, slc = _simplify_annotation(node.value, depth), _simplify_annotation(node.slice, depth + 1)
-        if val is None or slc is None: return None
-        return ast.copy_location(ast.Subscript(value=val, slice=slc, ctx=ast.Load()), node)
-    if isinstance(node, ast.Tuple):
-        elts = [_simplify_annotation(elt, depth) for elt in node.elts]
-        if any(e is None for e in elts): return None
-        return ast.copy_location(ast.Tuple(elts=elts, ctx=ast.Load()), node)
-    if isinstance(node, ast.BinOp):
-        left, right = _simplify_annotation(node.left, depth), _simplify_annotation(node.right, depth)
-        if left is None or right is None: return None
-        return ast.copy_location(ast.BinOp(left=left, op=node.op, right=right), node)
-    return node
+def _simplify_annotation(ctx, node):
+    "Strip nested type arguments without reformatting the annotation or dropping comments."
+    start,end,text = _span_text(ctx, node)
+    edits = []
+    def visit(n, depth=0):
+        if isinstance(n, (ast.Tuple, ast.BinOp)): return all(visit(c, depth) for c in ast.iter_child_nodes(n))
+        if not isinstance(n, ast.Subscript): return depth + _max_subscript_depth(n) < 2
+        if _max_subscript_depth(n.value): return False
+        if not depth: return visit(n.slice, 1)
+        name = getattr(n.value, "id", None) or getattr(n.value, "attr", None)
+        if not name or name in _UNBARE_TYPING or _span_has_comment(ctx, n.lineno, n.end_lineno-1): return False
+        a,b = ctx.src.span(n)
+        edits.append(((a-start, b-start), _get_source_segment(ctx, n.value)))
+        return True
+    if visit(node): return (start,end), replace_spans(text, edits)
 
 def _unwrap_docstring_src(seg, doc, clean, joins):
     "Apply the same Markdown line joins to the original literal and its decoded text."
@@ -712,10 +705,8 @@ def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges) -> Issue | None:
     col = ctx.src.char_col(node.lineno, node.col_offset)
     repl = _join_expr_lines(ctx, node)
     if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
-    if repl and col + len(repl) > COMBINE_WIDTH:
-        packed = _resplit(repl, col, indent, ctx.newline)
-        if packed is not None and packed.count("\n") + 1 >= len(seg_lines): return None
-        repl = packed
+    if repl and col + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, col, indent, ctx.newline)
+    if repl and repl.count("\n") + 1 >= len(seg_lines): return None
     edit = (ctx.src.span(node), repl) if repl else None
     msg = _with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
     return ctx.issue("inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
@@ -857,9 +848,8 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False) -> list[
     depth = _max_subscript_depth(node)
     if depth >= 2:
         msg = _with_hint(f"nested generics depth {depth}", "simplify or alias nested parts; less precise is fine if still correct")
-        simp = _simplify_annotation(node)
-        edit = None if simp is None or _max_subscript_depth(simp) >= 2 else (ctx.src.span(node), ast.unparse(simp))
-        _append_issue(issues, ctx.issue("nested-generics", getattr(node, "lineno", 1), msg, _segment_lines(ctx, node), edit))
+        edit = _simplify_annotation(ctx, node)
+        _append_issue(issues, ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node), edit))
     return issues
 
 def _unused_import_issues(ctx: _SourceCtx) -> list[Issue]:
