@@ -18,7 +18,7 @@ from pathlib import Path
 from fastcore.basics import PrettyString, partition, str2bool
 from fastcore.foundation import L
 from fastcore.meta import delegates
-from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, frontmatter_cells, is_export_call, mk_cell, nb_lang, prev_line, read_nb, write_nb
+from fastcore.nbio import CellRow, FoundCells, Notebook, dir_tag, frontmatter_cells, is_export_call, nb_lang, prev_line, read_nb, write_nb
 from fastcore.pyparse import PySource
 from fastcore.tools import replace_spans, view_lines
 from pyflakes.checker import Checker, ClassScope, ExportBinding, Importation, ModuleScope, StarImportation
@@ -1236,9 +1236,7 @@ def _code_cell(cell, path):
 def _prose(cell):
     "Fastship omits directives and headings ending in a dash."
     if cell.directive("chkstyle") == "skip": return False
-    copy = mk_cell(cell.source)
-    copy.remove_directives()
-    s = copy.source.strip()
+    s = cell.source_without_directives().strip()
     return bool(s) and not (s.startswith("#") and s.endswith(" -"))
 
 def _notebook_cells(nb, path: str):
@@ -1331,8 +1329,9 @@ def _narr_issue(cell, issues, rule, msg, hint, *, lineno=None, context_ids=()):
     issues.append(Issue(rule, cell["path"], lineno, _with_hint(msg, hint), [cell["orig_lines"][lineno - 1]],
         cell_id=cell["id"], context_ids=context_ids))
 
-def _statement_score(tree) -> int:
+def _statement_score(cell) -> int:
     "Score tiny functions as 1 total; otherwise definitions cost 3 and other statements 1."
+    if not (tree := cell["tree"]): return cell["n"]
     docs = {n.body[0] for n in ast.walk(tree) if isinstance(n, _SCOPES) and ast.get_docstring(n) is not None}
     stmts = {n for n in ast.walk(tree)
         if isinstance(n, ast.stmt) and not isinstance(n, (ast.Import, ast.ImportFrom)) and n not in docs}
@@ -1401,14 +1400,13 @@ def _check_notebook_narrative(cells: list, has_exp: bool, path: str, issues: lis
     for c in cells:
         if c is None:
             examples.clear()
-            after_prose = True
+            after_prose = bool(run)
             continue
         body = c["tree"].body if c["tree"] else []
         ndefs = _check_cell_defs(c, body, issues)
-        score = _statement_score(c["tree"]) if c["tree"] else c["n"]
-        if score:
+        if (c["export"] or after_prose) and (score := _statement_score(c)):
             if c["export"]: run.append((c, score, ndefs))
-            elif after_prose:
+            else:
                 _check_implementation_run(run, issues)
                 run.clear()
             after_prose = False
