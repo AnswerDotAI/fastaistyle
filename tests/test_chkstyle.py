@@ -101,6 +101,8 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
         ):
             return value
         def pick(value: Optional[Union[int, str]]) -> int: return 1
+        def columns(rows: list[list[  # integers in column order
+            int]]): return rows
         if col:  # Keep this explanation with the branch
             answer = choose(1)
         costs = dict(
@@ -114,6 +116,7 @@ def test_source_rewrite_protects_field_contracts_comments_and_literal_contents()
     assert _rules(issues) == {"lhs-assignment-annotation", "closing-bracket", "nested-generics"}
     assert all(i.category == "manual" for i in issues) and "[manual]" in str(issues.summary())
     assert "[safe-fix: 1, manual: 1]" in str(_check("a = 1; b = 2\ntry: a = 1; b = 2\nexcept Exception: pass\n").summary())
+    assert not _check('msg = "foo\\\nbar"\n')
     assert _fix('s = "a;b"; print(s);') == 's = "a;b"\nprint(s);'
     assert _fix("url = 'https://fast.ai'; print(url)") == "url = 'https://fast.ai'\nprint(url)"
     branch = "if x: a(); b()\nelse: c(); d()"
