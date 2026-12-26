@@ -289,12 +289,6 @@ def _find_suite_header(lines: list[str], start: int, stop: int, keyword: str) ->
 
 def _with_hint(msg: str, hint: str) -> str: return f"{msg} (hint: {hint})"
 
-def _filter_violations(issues: list[Issue], ignored: set[str]) -> list[Issue]:
-    "Remove ignored issues."
-    if not ignored: return issues
-    if ALL_RULES in ignored: return []
-    return [i for i in issues if i.rule not in ignored]
-
 def _max_subscript_depth(node):
     deepest = max(map(_max_subscript_depth, ast.iter_child_nodes(node)), default=0)
     return deepest + isinstance(node, ast.Subscript)
@@ -1414,13 +1408,13 @@ def _check_notebook_narrative(cells: list, has_exp: bool, path: str, issues: lis
         _check_example_run(c, body, examples, issues)
     _check_implementation_run(run, issues)
 
-def _check_nb(nb, path: str, align_closers: bool = False) -> Issues:
+def _check_nb(nb, path: str, ignored=frozenset()) -> Issues:
     if (nb_lang(nb) or "python").lower() != "python": return Issues()
     cells, narr_cells, module, skip_showdoc = _notebook_cells(nb, path)
-    issues = [issue for cell in cells if not cell["skip"] for issue in _cell_issues(cell, align_closers)]
+    issues = [issue for cell in cells if not cell["skip"] for issue in _cell_issues(cell, "closing-bracket" in ignored)]
     _check_notebook_unused_imports(cells, path, issues)
     if not skip_showdoc: _check_notebook_mixed_imports(cells, module is not None, issues)
-    _check_notebook_narrative(narr_cells, module is not None, path, issues)
+    if not NB_NARRATIVE_RULES.issubset(ignored): _check_notebook_narrative(narr_cells, module is not None, path, issues)
     for issue in issues: issue._nb = nb
     return Issues(issues)
 
@@ -1463,10 +1457,10 @@ def fix_notebook(
     write_nb(nb, p)
     return True
 
-def _check_path(path: str | Path, align_closers: bool = False) -> Issues:
+def _check_path(path: str | Path, ignored=frozenset()) -> Issues:
     p = str(path)
-    if p.endswith(".ipynb"): return _check_nb(read_nb(p), p, align_closers)
-    return Issues(source_issues(_read_source(p), p, align_closers=align_closers))
+    if p.endswith(".ipynb"): return _check_nb(read_nb(p), p, ignored)
+    return Issues(source_issues(_read_source(p), p, align_closers="closing-bracket" in ignored))
 
 def check_path(
     path: str | Path, # Path to a `.py` or `.ipynb` file
@@ -1491,9 +1485,8 @@ def _project_min_py(data: dict) -> tuple[int, int] | None:
     return max(floors) if floors else None
 
 def _cfg_root(root: str) -> str:
-    p, git = find_file_parents("pyproject.toml", root), find_file_parents(".git", root)
-    if p and git and not p.is_relative_to(git): p = None
-    return str(p) if p else (root if os.path.isdir(root) else os.path.dirname(os.path.abspath(root)))
+    if (p := find_file_parents(('pyproject.toml', '.git'), root, as_file=True)) and p.name=='pyproject.toml': return str(p.parent)
+    return root if os.path.isdir(root) else os.path.dirname(os.path.abspath(root))
 
 def _as_list(value) -> list[str]:
     "Normalize config/CLI list values."
@@ -1512,7 +1505,7 @@ def _rule_set(*values) -> set[str]:
 
 def _fix_rule_set(enabled: bool, cli_rules, cfg: dict, ignored: set[str], cli_ignored: set[str]) -> set[str]:
     "Rules selected for fixing."
-    if not enabled or ALL_RULES in ignored: return set()
+    if not enabled: return set()
     cli = _rule_set(cli_rules)
     if cli and ALL_RULES not in cli: return _fix_rules(cli) - cli_ignored
     return _fix_rules(cli or _rule_set(cfg.get("fix")) or SAFE_FIX_RULES) - ignored
@@ -1573,32 +1566,27 @@ def _ignored_rules(cfg, data, cli_ignored):
     if (min_py := _project_min_py(data)) and min_py >= (3, 12): ignored.add("py312-string")
     return ignored
 
-def _groups(roots, skip_paths, skip_path_re):
-    seen = set()
-    for root in roots:
-        cfg_root = _cfg_root(root)
-        cfg, data = _project_config(cfg_root)
-        if cfg.get("disabled"): continue
-        skips = skip_paths if skip_paths is not None else cfg.get("skip_paths", [])
-        files = [root] if os.path.isfile(root) else iter_py_files(root, skip_path_re or cfg.get("skip-path-re"), skips)
-        paths = [p for p in files if p not in seen]
-        seen.update(paths)
-        yield root, cfg_root, cfg, data, paths
-
 def _check_paths(args):
     "Check each path with its root's configuration. Return None when all roots are disabled."
     all_issues, file_roots, enabled = [], {}, False
     cli_ignored = _rule_set(args.ignore)
-    for root,cfg_root,cfg,data,paths in _groups(args.paths, args.skip_path, args.skip_path_re):
+    for root in args.paths:
+        cfg_root = _cfg_root(root)
+        cfg, data = _project_config(cfg_root)
+        if cfg.get("disabled"): continue
         enabled = True
         ignored = _ignored_rules(cfg, data, cli_ignored)
-        file_roots.update(dict.fromkeys(paths, root.rstrip("/") or root))
+        if ALL_RULES in ignored: continue
+        skips = args.skip_path if args.skip_path is not None else cfg.get("skip_paths", [])
+        paths = [root] if os.path.isfile(root) else iter_py_files(root, args.skip_path_re or cfg.get("skip-path-re"), skips)
         narr_skips = _as_list(cfg.get("nb_narrative_skip"))
         fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg, ignored, cli_ignored)
         for path in paths:
+            if path in file_roots: continue
+            file_roots[path] = root.rstrip("/") or root
             if fix_rules: fix_path(path, fix_rules)
             f_ign = ignored | NB_NARRATIVE_RULES if _path_matches(path, narr_skips, cfg_root) else ignored
-            all_issues += _filter_violations(_check_path(path, "closing-bracket" in f_ign), f_ign)
+            all_issues.extend(i for i in _check_path(path, f_ign) if i.rule not in f_ign)
     if not enabled: return None
     return Issues(sorted(all_issues, key=lambda i: (i.loc, i.lineno, i.rule, i.msg)),
         file_roots=file_roots, multi_root=len(args.paths) > 1 and any(os.path.isdir(p) for p in args.paths))
