@@ -14,7 +14,7 @@ notation: /why
 - workflow: try `chkstyle --fix --fix-rule all` first → inspect git or snapshot diff → fix `chkstyle` bugs/gaps at source before reverting hunks → revert only broken dynamic imports or intentional layouts    /dogfooding exposes tool gaps; even `SAFE_FIX_RULES` can alter manual layout or formatting test inputs
 - bare `--fix`: `SAFE_FIX_RULES` (all fixers except `unused-import`), honoring `[tool.chkstyle].ignore` and `--ignore`; explicit CLI `--fix-rule <rule>` overrides config `ignore` (honors CLI `--ignore`)
 - `RISKY_FIX_RULES` (`unused-import`): opt-in via `--fix-rule all`/`unused-import` or config `fix`; exempts `__init__.py`, import-only barrels, and import + `__all__` route-wiring modules    /breaks dynamic runtime contracts (string-referenced entrypoints, matplotlib backends, import smoke tests)
-- `nested-generics`: auto-simplifies param and return annotations (`list[list[int]]` → `list[list]`); diff drops an important inner type → extract a named type alias manually    /annotations are for docs
+- `nested-generics`: check only; drop detail unless callers or tools need it (e.g. generated schemas)
 - Python `fix_*`: pass `SAFE_FIX_RULES` (`{"all"}` includes `unused-import`); dry-run: `nb = read_nb(p); fix_nb(nb, SAFE_FIX_RULES, p); check_nb(nb, p)`; check-only: `split-string-literal`, `py312-string` (PEP 701 Python 3.12+ f-string expressions and Python 3.14 `t"..."`; skipped when `requires-python >= 3.12`)
 
 ### Pragmas

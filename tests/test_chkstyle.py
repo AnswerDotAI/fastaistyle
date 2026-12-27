@@ -43,7 +43,7 @@ def test_source_rewrite_preserves_results_and_reaches_a_stable_clean_source():
             ceil,
         )
 
-        def summarize(xs: list[list[int]]):
+        def summarize(xs: list[int]):
             """Calculate the summary."""
             bonus: int = 1
             cfg = {"scale": 2, "offset": bonus, "label": "→ next"}
@@ -66,13 +66,13 @@ def test_source_rewrite_preserves_results_and_reaches_a_stable_clean_source():
         ''')
     expected = {"consecutive-short-imports", "unused-import", "multi-line-from-import", "single-line-docstring",
         "lhs-assignment-annotation", "dict-literal", "closing-bracket", "continuation-indent", "semicolon",
-        "single-statement-body", "nested-generics", "inefficient-multiline-expression"}
+        "single-statement-body", "inefficient-multiline-expression"}
     assert expected <= _rules(_check(src))
     fixed = _fix(src)
     assert _check(fixed) == []
     before, after = _run(src), _run(fixed)
     for xs in ([], [1, 2, 3]): assert before["summarize"](xs) == after["summarize"](xs)
-    assert "def summarize(xs: list[list]):" in fixed and "\n    )->int:\n" in fixed and "→ next" in fixed
+    assert "\n    )->int:\n" in fixed and "→ next" in fixed
     nested = "f(\n    g(\n        1,\n    ),\n    (\n        2,\n    ),\n    h(3),\n)\n"
     fixed_cb = _fix(nested, ["closing-bracket"])
     assert fixed_cb == "f(\n    g(\n        1),\n    (\n        2,),\n    h(3))\n" and not ({"closing-bracket", "continuation-indent"} & _rules(_check(fixed_cb)))
@@ -433,7 +433,7 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     assert "By rule:" in out and "By path:" in out and "other" in out and "off" not in out
     assert "unused-import" in out and "[risky-fix]" in out and "[safe-fix]" in out
     capsys.readouterr()
-    assert chkstyle.main(["chkstyle", "--fix", "--summary", "other"]) == 1
+    assert chkstyle.main(["chkstyle", "--fix", "--summary", "other", "./other/m.py"]) == 1
     assert other.read_text() == "import os\na = 1\nb = 2\n"
     out = capsys.readouterr().out
     assert "1 violation(s) in 1/1 file(s) (risky-fix: 1)" in out and "By file:" not in out
@@ -639,10 +639,10 @@ def test_closer_alignment_barrels_tables_and_return_generics():
     pad2 = 'd = {\n    "a":    1,\n    "bb":   "keep  spaces"}\n'
     assert _fix(pad2, ["inefficient-multiline-expression"]) == 'd = {"a": 1, "bb": "keep  spaces"}\n'
     ret_g = "def step(grid: list[list[int]]) -> list[list[int]]: return grid\n"
-    assert _fix(ret_g, ["nested-generics"]) == "def step(grid: list[list]) -> list[list]: return grid\n"
+    assert [i.rule for i in _check(ret_g)] == ["nested-generics"] * 2 and _fix(ret_g) == ret_g
     wrapped = 'def step(xs: Annotated[list[int], tags[a[b]]]) -> typing.Annotated[list[list[int]], "rows", tags[a[b]]]: return xs\n'
     assert [i.rule for i in _check(wrapped)] == ["nested-generics"]
-    assert _fix(wrapped, ["nested-generics"]) == wrapped.replace("list[list[int]]", "list[list]")
+    assert _fix(wrapped) == wrapped
     assert "continuation-indent" in chkstyle.SAFE_FIX_RULES and "inefficient-multiline-expression" in chkstyle.SAFE_FIX_RULES
     assert chkstyle.RISKY_FIX_RULES == {"unused-import"}
     assert chkstyle.check_source("from . import admin\nfrom .app import app\n__all__ = ['app']\n", "pkg/setup_app.py") == []
