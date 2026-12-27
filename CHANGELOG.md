@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.35
+
+### Bug Fixes
+
+- Report nested generic annotations without rewriting them ([#53](https://github.com/AnswerDotAI/fastaistyle/pull/53)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.34
 
 ### Bug Fixes
