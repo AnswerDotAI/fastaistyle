@@ -257,11 +257,9 @@ def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes
     assert chkstyle.check_source("from .mod import foo\n", "pkg/__init__.py") == []
 
 
-def test_source_segment_matches_the_stdlib_for_multiline_and_utf8_nodes():
-    src = 'x = {"a": 1,\n     "é": [2, 3]}\ny = "ü"; z = f(1,\n  2)\n'
-    ctx,_ = chkstyle.core._source_ctx('t.py', *chkstyle.core._split_source(src))
-    for node in ast.walk(ctx.tree):
-        if hasattr(node, "lineno"): assert chkstyle.core._get_source_segment(ctx, node) == ast.get_source_segment(src, node)
+def test_fixes_preserve_multiline_and_utf8_source():
+    src = 'y = "ü"; x: dict = {"a": 1,\n                    "é": [2, 3]}\n'
+    assert _fix(src, ["lhs-assignment-annotation"]) == src.replace(": dict", "")
     src = 's = "a\u2028abcdefghij"\r\nx: int = 2; print(x)'
     assert _fix(src) == 's = "a\u2028abcdefghij"\r\nx = 2\r\nprint(x)'
 

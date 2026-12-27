@@ -256,15 +256,9 @@ def _dict_keyword_keys(node) -> list[str] | None:
 
 def _is_docstring_stmt(stmt) -> bool: return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
 
-def _span_text(ctx, node):
-    start,end = ctx.src.span(node)
-    return start,end,ctx.src.text[start:end]
-
-def _get_source_segment(ctx, node) -> str: return _span_text(ctx, node)[2]
-
 def _snippet(seg): return [line.rstrip() for line in io.StringIO(seg, newline="")]
 
-def _segment_lines(ctx, node): return _snippet(_get_source_segment(ctx, node))
+def _segment_lines(ctx, node): return _snippet(ctx.src.segment(node))
 
 def _first_line_indent(lines: list[str], lineno: int | None) -> int:
     if not lineno or not 1 <= lineno <= len(lines): return 0
@@ -376,7 +370,7 @@ def _standalone_import(ctx, node, seg):
     return seg == ctx.lines[node.lineno-1].strip()
 
 def _is_short_single_import(ctx, node):
-    return len(node.names)==1 and len(ctx.lines[node.lineno-1])<50 and _standalone_import(ctx, node, _get_source_segment(ctx, node))
+    return len(node.names)==1 and len(ctx.lines[node.lineno-1])<50 and _standalone_import(ctx, node, ctx.src.segment(node))
 
 def _import_src(aliases): return "import " + ", ".join(map(_alias_src, aliases))
 
@@ -529,7 +523,7 @@ def _resplit(repl: str, col: int, indent: int, newline: str) -> str | None:
 def _dict_fix_src(ctx, node, keys) -> str | None:
     "Replacement source for an eligible dict literal."
     indent = _first_line_indent(ctx.lines, node.lineno)
-    parts = [f"{key}={_get_source_segment(ctx, value).strip()}" for key,value in zip(keys, node.values)]
+    parts = [f"{key}={ctx.src.segment(value).strip()}" for key,value in zip(keys, node.values)]
     res = f"dict({', '.join(parts)})"
     if indent + len(res) <= COMBINE_WIDTH: return res
     return _resplit(res, ctx.src.char_col(node.lineno, node.col_offset), indent, ctx.newline)
@@ -557,7 +551,7 @@ def _unwrap_docstring_src(seg, doc, clean, joins):
 def _docstring_issue(ctx, stmt):
     "Single-line quoting or hard-wrapped prose, depending on the decoded docstring."
     doc = stmt.value.value
-    start,end,seg = _span_text(ctx, stmt)
+    start,end,seg = ctx.src.span_text(stmt)
     if "\n" in doc:
         clean = inspect.cleandoc(doc)
         joins = [b.start+i for b in md_blocks(clean) if b.kind=="para" for i in range(1, len(b.lines))]
@@ -588,7 +582,7 @@ def _lhs_issue(ctx: _SourceCtx, node):
     if node in ctx.class_fields: return
     edit = None
     if node.value is not None and not _node_has_comment(ctx, node):
-        target, value = _get_source_segment(ctx, node.target), _get_source_segment(ctx, node.value)
+        target, value = ctx.src.segment(node.target), ctx.src.segment(node.value)
         if target and value: edit = (ctx.src.span(node), f"{target.strip()} = {value.strip()}")
     msg = _with_hint("lhs assignment annotation", "move the type hint to function signatures; keep plain assignments in normal code")
     ctx.issue("lhs-assignment-annotation", node.lineno, msg, _segment_lines(ctx, node), edit)
@@ -728,16 +722,16 @@ def _format_builder_call(ctx, node, seg, line_indent, col, trail):
     if node.keywords and ctx.src.span(node.args[-1]) > ctx.src.span(node.keywords[0]): return None
     child_indent = line_indent + 4
     def child(arg, extra):
-        text = _get_source_segment(ctx, arg)
+        text = ctx.src.segment(arg)
         if not _is_nested_builder(arg): return text
         return _format_builder_call(ctx, arg, text, child_indent, child_indent, extra)
 
     items = [child(arg, extra) for arg,extra in _with_trail(node.args, 0 if node.keywords else trail)]
     if len(items) == 1 and not node.keywords and "\n" not in (items[0] or ""): return seg
     if None in items: return None
-    kws = [_get_source_segment(ctx, kw) for kw in node.keywords]
+    kws = [ctx.src.segment(kw) for kw in node.keywords]
     items.extend(_pack_kw_lines(kws, child_indent, trail))
-    opener = _get_source_segment(ctx, node.func) + "("
+    opener = ctx.src.segment(node.func) + "("
     if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (str, int, float)):
         if "\n" not in items[0] and col + len(opener) + len(items[0]) + 1 <= BUILDER_WIDTH: opener += items.pop(0) + ","
     sep = ctx.newline + " " * child_indent
@@ -765,7 +759,7 @@ def _match_builder(ctx, node, parent, bad_indent_lines):
     end_col,trail = _builder_end(ctx, node)
     if end_col + trail <= BUILDER_WIDTH: return None
     line = ctx.lines[lineno - 1]
-    start,end,seg = _span_text(ctx, node)
+    start,end,seg = ctx.src.span_text(node)
     line_start = ctx.src.offsets[lineno - 1]
     indent = _line_indent(line)
     col = start - line_start if node.lineno == lineno else indent
@@ -817,7 +811,7 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False):
 def _unused_import_issues(ctx: _SourceCtx):
     "Issues for unused imports."
     for node,unused in _unused_import_items(ctx.tree, ctx.path):
-        start,end,seg = _span_text(ctx, node)
+        start,end,seg = ctx.src.span_text(node)
         edit = None
         if _standalone_import(ctx, node, seg):
             aliases = [alias for alias in node.names if _import_name(alias, isinstance(node, ast.ImportFrom)) not in unused]
