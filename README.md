@@ -118,7 +118,7 @@ Directory traversal respects `.gitignore` and `.ignore` files automatically alon
 
 The checker prints violations with file paths, line numbers, the offending code, and a short fix hint. When violations are found, it also prints a reminder to prioritize clarity and match the spirit of the style guide.
 
-For Python and Rust design review, use [Codefacts](https://github.com/AnswerDotAI/nlines). `cfact metrics` and `cfact smells` read exported Python modules. Use `chkstyle` on the source notebooks for style checks and fixes.
+For Python and Rust design review, use [Codefacts](https://github.com/AnswerDotAI/nlines). `cfact-metrics` and `cfact-smells` read exported Python modules. Use `chkstyle` on the source notebooks for style checks and fixes.
 
 ### Jupyter Notebook Support
 
@@ -380,16 +380,9 @@ def process(x: int, name: str) -> Result: ...
 ```
 
 ### `nested generics depth >= 2` (`nested-generics`)
-Keep parameter and return annotations simple. For an outer `Annotated[T, ...]`, only `T` counts toward nesting depth. For example, `Annotated[list[int], "rows"]` passes; the fixer changes `Annotated[list[list[int]], "rows"]` to `Annotated[list[list], "rows"]`.
+Drop type details that don't help callers or tools. For example, when a function only counts rows, `rows: list` tells the caller enough. Keep `rows: list[list[int]]` when a tool uses it to generate a schema for an integer grid.
 
-```python
-# Bad
-def process(items: list[dict[str, list[int]]]): ...
-
-# Good
-Payload = dict[str, list[int]]
-def process(items: list[Payload]): ...
-```
+`chkstyle` reports nested parameter and return types but never rewrites them. For `Annotated[T, ...]`, only `T` counts toward nesting depth.
 
 ### Notebook narrative rules
 

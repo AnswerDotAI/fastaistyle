@@ -49,7 +49,7 @@ _LEN_EXEMPT_TOKS = {tokenize.STRING, tokenize.COMMENT} | _FSTARTS | STRING_PART_
 NB_NARRATIVE_RULES = set("too-many-defs long-exported-cell long-example-cell long-implementation-run comment-in-example example-run".split())
 MAX_CELL_DEFS, MAX_EXPORT_CELL_LINES, MAX_EXAMPLE_CELL_LINES = 3, 50, 10
 MAX_IMPLEMENTATION_SCORE, MAX_EXAMPLE_RUN = 24, 3
-SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call nested-generics semicolon single-line-docstring single-statement-body unused-import".split())
+SUPPORTED_FIX_RULES = set("consecutive-short-imports continuation-indent closing-bracket dict-literal hard-wrapped-docstring inefficient-multiline-expression lhs-assignment-annotation multi-line-from-import nested-builder-call semicolon single-line-docstring single-statement-body unused-import".split())
 RISKY_FIX_RULES = {"unused-import"}
 SAFE_FIX_RULES = SUPPORTED_FIX_RULES - RISKY_FIX_RULES
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -534,25 +534,6 @@ def _dict_fix_src(ctx, node, keys) -> str | None:
     if indent + len(res) <= COMBINE_WIDTH: return res
     return _resplit(res, ctx.src.char_col(node.lineno, node.col_offset), indent, ctx.newline)
 
-_UNBARE_TYPING = {"Annotated", "ClassVar", "Concatenate", "Final", "Literal", "NotRequired",
-    "Optional", "ReadOnly", "Required", "TypeGuard", "TypeIs", "Union", "Unpack"}
-
-def _simplify_annotation(ctx, node):
-    "Strip nested type arguments without reformatting the annotation or dropping comments."
-    start,end,text = _span_text(ctx, node)
-    edits = []
-    def visit(n, depth=0):
-        if isinstance(n, (ast.Tuple, ast.BinOp)): return all(visit(c, depth) for c in ast.iter_child_nodes(n))
-        if not isinstance(n, ast.Subscript): return depth + _max_subscript_depth(n) < 2
-        if _max_subscript_depth(n.value): return False
-        if not depth: return visit(n.slice, 1)
-        name = getattr(n.value, "id", None) or getattr(n.value, "attr", None)
-        if not name or name in _UNBARE_TYPING or _span_has_comment(ctx, n.lineno, n.end_lineno-1): return False
-        a,b = ctx.src.span(n)
-        edits.append(((a-start, b-start), _get_source_segment(ctx, n.value)))
-        return True
-    if visit(node): return (start,end), replace_spans(text, edits)
-
 def _unwrap_docstring_src(seg, doc, clean, joins):
     "Apply the same Markdown line joins to the original literal and its decoded text."
     def first(s): return next(i for i,line in enumerate(s.splitlines()) if line.strip())
@@ -830,9 +811,8 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False):
     node = _annotation_type(node)
     depth = _max_subscript_depth(node)
     if depth >= 2:
-        msg = _with_hint(f"nested generics depth {depth}", "simplify or alias nested parts; less precise is fine if still correct")
-        edit = _simplify_annotation(ctx, node)
-        ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node), edit)
+        msg = _with_hint(f"nested generics depth {depth}", "drop detail that neither callers nor tools need")
+        ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node))
 
 def _unused_import_issues(ctx: _SourceCtx):
     "Issues for unused imports."
@@ -1582,6 +1562,7 @@ def _check_paths(args):
         narr_skips = _as_list(cfg.get("nb_narrative_skip"))
         fix_rules = _fix_rule_set(args.fix, args.fix_rule, cfg, ignored, cli_ignored)
         for path in paths:
+            path = str(Path(path))
             if path in file_roots: continue
             file_roots[path] = root.rstrip("/") or root
             if fix_rules: fix_path(path, fix_rules)
