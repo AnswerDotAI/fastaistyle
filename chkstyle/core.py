@@ -13,6 +13,7 @@ assert fixed == "x = 1\ny = 2\n" and n == 1
 import ast, fnmatch, inspect, io, keyword, math, os, re, sys, tokenize, warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
 from fastcore.basics import PrettyString, partition, str2bool
@@ -177,6 +178,11 @@ class _SourceCtx:
     src: PySource; path: str; lines: list[str]; tree: ast.Module; newline: str
     tokens: list; comments: dict[int, str]; suppressed: set[int]; line_infos: dict; class_fields: set; tuple_closers: set
     issues: list[Issue] = field(default_factory=list)
+    layouts: dict = field(default_factory=dict)
+
+    def layout(self, node):
+        if node not in self.layouts: self.layouts[node] = _ExprLayout(self, node)
+        return self.layouts[node]
 
     def issue(self, rule: str, lineno: int, msg: str, lines=None, edit=None):
         if lineno in self.suppressed: return
@@ -632,46 +638,6 @@ def _is_aligned_table(ctx: _SourceCtx, node) -> bool:
     if len({c.lineno for c in cells}) < 3 or len(set(cols)) != 1: return False
     return sum(col >= 2 and ctx.lines[c.lineno - 1][col - 2:col] == "  " for c, col in zip(cells, cols)) >= 2
 
-def _join_expr_lines(ctx, node) -> str | None:
-    "Change gaps between existing tokens, preserving literal spelling."
-    start,end = ctx.src.span(node)
-    def pos(loc): return ctx.src.offsets[loc[0]-1] + loc[1] - start
-    tokens = (t for i in range(node.lineno, node.end_lineno+1) for t in ctx.line_infos.get(i, {}).get("tokens", ())
-        if pos(t.start)>=0 and pos(t.end)<=end-start)
-
-    def gap_edit(left, right):
-        a,b = pos(left.end),pos(right.start)
-        if b<=a: return
-        x,y = left.string,right.string
-        if left.end[0] != right.start[0]:
-            if x=="," and y in (")", "]", "}") and right.end not in ctx.tuple_closers: a -= 1
-            gap = "" if x in ("(", "[", "{", ".") or y in (")", "]", "}", ",", ".") else " "
-        elif b-a>1 and x in (",", ":"): gap = " "
-        elif b-a>1 and (x in ("(", "[", "{") or y in (")", "]", "}")): gap = ""
-        else: return
-        return (a,b), gap
-
-    edits = (edit for left,right in pairwise(tokens) if (edit := gap_edit(left, right)))
-    joined = replace_spans(ctx.src.text[start:end], edits)
-    if _same_expr(joined, node): return joined
-
-def _multiline_expr_issue(ctx: _SourceCtx, node, split_ranges):
-    "Issue for inefficient multiline expression."
-    if node is None or node.lineno == node.end_lineno: return
-    if any(node.lineno <= e and s <= node.end_lineno for s, e in split_ranges): return
-    seg_lines = _segment_lines(ctx, node)
-    indent = _first_line_indent(ctx.lines, node.lineno)
-    if not _is_inefficient_multiline(seg_lines, indent, _node_has_comment(ctx, node)): return
-    if any(_keep_layout(ctx, n) for n in ast.walk(node)): return
-    col = ctx.src.char_col(node.lineno, node.col_offset)
-    repl = _join_expr_lines(ctx, node)
-    if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', "\n".join(seg_lines)): repl = ast.unparse(node)
-    if repl and col + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, col, indent, ctx.newline)
-    if repl and repl.count("\n") + 1 >= len(seg_lines): return
-    edit = (ctx.src.span(node), repl) if repl else None
-    msg = _with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
-    ctx.issue("inefficient-multiline-expression", node.lineno, msg, seg_lines, edit)
-
 def _is_pascal_call(node) -> bool:
     if not isinstance(node, ast.Call): return False
     fn = node.func
@@ -679,27 +645,13 @@ def _is_pascal_call(node) -> bool:
     nm = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else ""
     return bool(nm) and nm[0].isupper() and "_" not in nm
 
-def _is_builder_call(node) -> bool: return _is_pascal_call(node) and any(_is_pascal_call(a) for a in node.args)
-
 def _is_str_arg(node) -> bool: return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str))
-
-def _is_nested_builder(node) -> bool:
-    if not _is_pascal_call(node): return False
-    pargs = [a for a in node.args if _is_pascal_call(a)]
-    if any(_is_pascal_call(child) for a in pargs for child in a.args): return True
-    return len(pargs) >= 2 and not any(_is_str_arg(a) for a in node.args[1:])
 
 def _is_builder_seq(node) -> bool:
     if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) < 2: return False
     if len({e.lineno for e in node.elts}) != len(node.elts): return False
     n = sum(_is_pascal_call(e) for e in node.elts)
     return n >= 2 and n * 2 >= len(node.elts)
-
-def _builder_end(ctx, node):
-    "End column and number of trailing closers or commas to leave room for."
-    col = ctx.src.char_col(node.end_lineno, node.end_col_offset)
-    tail = ctx.lines[node.end_lineno-1][col:]
-    return col,len(tail) - len(tail.lstrip(")]},"))
 
 def _with_trail(items, trail):
     "Reserve one column for a comma or the final closer, plus any outer closers on the last item."
@@ -716,77 +668,139 @@ def _pack_kw_lines(kws: list[str], indent: int, trail: int) -> list[str]:
     if cur: lines.append(cur)
     return lines
 
-def _format_builder_call(ctx, node, seg, line_indent, col, trail):
-    "Format a matched builder, keeping children that fit or aren't nested builders as written."
-    if "\n" not in seg and col + len(seg) + trail <= BUILDER_WIDTH: return seg
-    if node.keywords and ctx.src.span(node.args[-1]) > ctx.src.span(node.keywords[0]): return None
-    child_indent = line_indent + 4
-    def child(arg, extra):
-        text = ctx.src.segment(arg)
-        if not _is_nested_builder(arg): return text
-        return _format_builder_call(ctx, arg, text, child_indent, child_indent, extra)
+class _ExprLayout:
+    "Source spelling and builder structure shared by expansion and compaction."
+    def __init__(self, ctx, node):
+        self.ctx, self.node = ctx, node
+        self.start, self.end, self.text = ctx.src.span_text(node)
+        self.col = self.start - ctx.src.offsets[node.lineno-1]
+        self.end_col = self.end - ctx.src.offsets[node.end_lineno-1]
+        tail = ctx.lines[node.end_lineno-1][self.end_col:]
+        self.trail = len(tail) - len(tail.lstrip(")]},"))
+        self.builders = [a for a in node.args if _is_pascal_call(a)] if _is_pascal_call(node) else []
 
-    items = [child(arg, extra) for arg,extra in _with_trail(node.args, 0 if node.keywords else trail)]
-    if len(items) == 1 and not node.keywords and "\n" not in (items[0] or ""): return seg
-    if None in items: return None
-    kws = [ctx.src.segment(kw) for kw in node.keywords]
-    items.extend(_pack_kw_lines(kws, child_indent, trail))
-    opener = ctx.src.segment(node.func) + "("
-    if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (str, int, float)):
-        if "\n" not in items[0] and col + len(opener) + len(items[0]) + 1 <= BUILDER_WIDTH: opener += items.pop(0) + ","
-    sep = ctx.newline + " " * child_indent
-    return opener + sep + ("," + sep).join(items) + ")"
+    @cached_property
+    def joined(self) -> str | None:
+        "Change gaps between existing tokens, preserving literal spelling."
+        ctx, node = self.ctx, self.node
+        def pos(loc): return ctx.src.offsets[loc[0]-1] + loc[1] - self.start
+        tokens = (t for i in range(node.lineno, node.end_lineno+1) for t in ctx.line_infos.get(i, {}).get("tokens", ())
+            if pos(t.start)>=0 and pos(t.end)<=len(self.text))
 
-def _keep_layout(ctx, node):
-    if isinstance(node, ast.Constant):
-        val = node.value
-        return (isinstance(val, str) and "\n" in val) or (isinstance(val, bytes) and b"\n" in val)
-    if _is_aligned_table(ctx, node): return True
-    if not (_is_builder_call(node) or _is_builder_seq(node)) or node.lineno == node.end_lineno: return False
-    # A single-child wrapper follows its child, which ast.walk visits separately.
-    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords: return False
-    joined = _join_expr_lines(ctx, node)
-    col = ctx.src.char_col(node.lineno, node.col_offset)
-    _,trail = _builder_end(ctx, node)
-    single_len = len(joined) if joined is not None else _combined_len(_segment_lines(ctx, node), 0)
-    return col + single_len + trail > BUILDER_WIDTH
+        def gap_edit(left, right):
+            a,b = pos(left.end),pos(right.start)
+            if b<=a: return
+            x,y = left.string,right.string
+            if left.end[0] != right.start[0]:
+                if x=="," and y in (")", "]", "}") and right.end not in ctx.tuple_closers: a -= 1
+                gap = "" if x in ("(", "[", "{", ".") or y in (")", "]", "}", ",", ".") else " "
+            elif b-a>1 and x in (",", ":"): gap = " "
+            elif b-a>1 and (x in ("(", "[", "{") or y in (")", "]", "}")): gap = ""
+            else: return
+            return (a,b), gap
 
-def _match_builder(ctx, node, parent, bad_indent_lines):
-    "Return (line, optional safe edit) when changing this call's layout is useful."
-    if not _is_nested_builder(node): return None
-    lineno = node.func.end_lineno
-    if lineno != node.end_lineno or lineno in bad_indent_lines: return None
-    end_col,trail = _builder_end(ctx, node)
-    if end_col + trail <= BUILDER_WIDTH: return None
-    line = ctx.lines[lineno - 1]
-    start,end,seg = ctx.src.span_text(node)
-    line_start = ctx.src.offsets[lineno - 1]
-    indent = _line_indent(line)
-    col = start - line_start if node.lineno == lineno else indent
-    prefix = line[indent:col]
-    if indent + len(seg) + trail <= BUILDER_WIDTH and ("," in prefix or ":" in prefix): return None
-    move = isinstance(parent, ast.Call) and node.lineno == parent.func.end_lineno < parent.end_lineno and node in parent.args
-    if move: indent = col = indent + 4
-    text = _format_builder_call(ctx, node, seg, indent, col, trail)
-    if not text or (not move and text == seg): return None
-    if _node_has_comment(ctx, node) or not _same_expr(text, node): return lineno, None
-    if move:
-        while start > line_start and ctx.src.text[start - 1] == " ": start -= 1
-        text = f"{ctx.newline}{' ' * indent}{text}"
-    return lineno, ((start,end), text)
+        edits = (edit for left,right in pairwise(tokens) if (edit := gap_edit(left, right)))
+        joined = replace_spans(self.text, edits)
+        if _same_expr(joined, node): return joined
+
+    @cached_property
+    def nested(self):
+        if any(self.ctx.layout(a).builders for a in self.builders): return True
+        return len(self.builders) >= 2 and not any(_is_str_arg(a) for a in self.node.args[1:])
+
+    def needs_break(self, col, trail):
+        return self.nested and ("\n" in self.text or col + len(self.text) + trail > BUILDER_WIDTH)
+
+    def keep_layout(self):
+        for node in ast.walk(self.node):
+            if isinstance(node, ast.Constant):
+                val = node.value
+                if (isinstance(val, str) and "\n" in val) or (isinstance(val, bytes) and b"\n" in val): return True
+            if _is_aligned_table(self.ctx, node): return True
+            if isinstance(node, (ast.Call, ast.List, ast.Tuple)) and node.lineno != node.end_lineno:
+                if self.ctx.layout(node).wide_builder(): return True
+        return False
+
+    def wide_builder(self):
+        node = self.node
+        if isinstance(node, ast.Call) and node.args and _is_pascal_call(node.args[0]):
+            child = self.ctx.layout(node.args[0])
+            dest = self.col + len(self.ctx.src.segment(node.func)) + 1
+            if child.node.lineno == child.node.end_lineno and child.needs_break(dest, child.trail): return True
+        if not (self.builders or _is_builder_seq(node)): return False
+        # A single-child wrapper follows its child, which ast.walk visits separately.
+        if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords: return False
+        width = len(self.joined) if self.joined is not None else _combined_len(_snippet(self.text), 0)
+        return self.col + width + self.trail > BUILDER_WIDTH
+
+    def compact(self, split_ranges):
+        ctx, node = self.ctx, self.node
+        if any(node.lineno <= e and s <= node.end_lineno for s,e in split_ranges): return
+        lines = _snippet(self.text)
+        indent = _first_line_indent(ctx.lines, node.lineno)
+        if not _is_inefficient_multiline(lines, indent, _node_has_comment(ctx, node)): return
+        if self.keep_layout(): return
+        repl = self.joined
+        if repl is None and not re.search(r'(?:^|[^\w])[bBuUfF]*[rR][bBuUfF]*["\']', self.text): repl = ast.unparse(node)
+        if repl and self.col + len(repl) > COMBINE_WIDTH: repl = _resplit(repl, self.col, indent, ctx.newline)
+        if repl and repl.count("\n") + 1 >= len(lines): return
+        edit = ((self.start, self.end), repl) if repl else None
+        msg = _with_hint("inefficient multiline expression", "condense to fewer lines; avoid leaving `(`, `dict(`, or `{` on their own line")
+        ctx.issue("inefficient-multiline-expression", node.lineno, msg, lines, edit)
+
+    def format_at(self, indent, col, trail):
+        "Expand only nested builders that don't fit at the destination."
+        ctx, node = self.ctx, self.node
+        if not self.needs_break(col, trail): return self.text
+        if node.keywords and ctx.src.span(node.args[-1]) > ctx.src.span(node.keywords[0]): return None
+        child = indent + 4
+        args = _with_trail(node.args, 0 if node.keywords else trail)
+        items = [ctx.layout(a).format_at(child, child, extra) for a,extra in args]
+        if len(items) == 1 and not node.keywords and "\n" not in (items[0] or ""): return self.text
+        if None in items: return None
+        kws = [ctx.src.segment(kw) for kw in node.keywords]
+        items.extend(_pack_kw_lines(kws, child, trail))
+        opener = ctx.src.segment(node.func) + "("
+        if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (str, int, float)):
+            if "\n" not in items[0] and col + len(opener) + len(items[0]) + 1 <= BUILDER_WIDTH: opener += items.pop(0) + ","
+        sep = ctx.newline + " " * child
+        return opener + sep + ("," + sep).join(items) + ")"
+
+    def expand(self, parent, bad_indent_lines):
+        "Return (line, optional safe edit) when changing this call's layout is useful."
+        ctx, node = self.ctx, self.node
+        lineno = node.func.end_lineno
+        if lineno != node.end_lineno or lineno in bad_indent_lines or not self.nested: return
+        if self.end_col + self.trail <= BUILDER_WIDTH: return
+        line = ctx.lines[lineno - 1]
+        start = self.start
+        line_start = ctx.src.offsets[lineno - 1]
+        indent = _line_indent(line)
+        col = self.col if node.lineno == lineno else indent
+        prefix = line[indent:col]
+        if indent + len(self.text) + self.trail <= BUILDER_WIDTH and ("," in prefix or ":" in prefix): return
+        move = isinstance(parent, ast.Call) and node.lineno == parent.func.end_lineno < parent.end_lineno and node in parent.args
+        if move: indent = col = indent + 4
+        text = self.format_at(indent, col, self.trail)
+        if not text or (not move and text == self.text): return
+        if _node_has_comment(ctx, node) or not _same_expr(text, node): return lineno, None
+        if move:
+            while start > line_start and ctx.src.text[start - 1] == " ": start -= 1
+            text = f"{ctx.newline}{' ' * indent}{text}"
+        return lineno, ((start, self.end), text)
 
 def _builder_call_issues(ctx: _SourceCtx, bad_indent_lines):
-    "Issues (with safe edits) for long single-line nested PascalCase builder calls."
+    "Expand outermost matching calls and keep their suites from collapsing."
     msg = _with_hint(f"nested builder call >{BUILDER_WIDTH} chars on one line",
         "break nested PascalCase builders across lines with one positional child per line and combined closing `)`")
     def walk(node, parent=None):
-        match = _match_builder(ctx, node, parent, bad_indent_lines)
-        if match is not None:
+        if _is_pascal_call(node) and (match := ctx.layout(node).expand(parent, bad_indent_lines)):
             lineno, edit = match
             ctx.issue("nested-builder-call", lineno, msg, edit=edit)
             return
         for child in ast.iter_child_nodes(node): walk(child, node)
     walk(ctx.tree)
+    return ctx.issue_lines("nested-builder-call")
 
 def _annotation_type(node):
     match node:
@@ -1094,8 +1108,7 @@ def _ctx_issues(ctx, check_unused, notebook, align_closers):
     for lineno, info in sorted(ctx.line_infos.items()): _continuation_indent_issue(ctx, lineno, info, align_closers)
     _line_length_issues(ctx)
     _semicolon_issues(ctx, notebook)
-    _builder_call_issues(ctx, ctx.issue_lines("continuation-indent"))
-    builder_lines = ctx.issue_lines("nested-builder-call")
+    builder_lines = _builder_call_issues(ctx, ctx.issue_lines("continuation-indent"))
     for node in ast.walk(ctx.tree): _check_node(ctx, node, split_ranges, builder_lines)
     return ctx.issues
 
@@ -1111,7 +1124,7 @@ def _check_node(ctx, node, split_ranges, builder_lines):
     if isinstance(node, _FUNCS) and node.returns: _annotation_issues(ctx, node.returns, check_nested=True)
     if isinstance(node, ast.arg) and node.annotation: _annotation_issues(ctx, node.annotation, check_nested=True)
     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr)) and not _is_docstring_stmt(node):
-        _multiline_expr_issue(ctx, node.value, split_ranges)
+        if (expr := node.value) and expr.lineno != expr.end_lineno: ctx.layout(expr).compact(split_ranges)
     for kind,owner,suite in _suite_items(node): _suite_issue(ctx, kind, owner, suite, builder_lines)
 
 def fix_source(
