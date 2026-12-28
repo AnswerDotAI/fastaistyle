@@ -583,6 +583,10 @@ def test_nested_builder_call_formats_trees_and_coexists_with_multiline_checks():
     assert _fix(hang, ["all"]) == "def f():\n    return Main(H1('Hi'),\n        Div(H2('Sub'), P('Body text here'), cls='wide-card-body-class'),\n        cls='container')\n"
     seq = "app, rt = fast_app(pico=False, hdrs=(\n    Meta(charset='UTF-8'),\n    Meta(name='viewport', content='width=device-width, initial-scale=1.0'),\n    Script(src='https://cdn.tailwindcss.com')))\n"
     assert _check(seq) == []
+    prompt = """
+        result = render(Card(H2('Profile'), P('Choose the email address where we should send your notifications.')),
+            cls='settings-panel flex flex-wrap border px-6')"""
+    assert not _check(_fix(prompt))
 
 
 def test_py312_string_rule():
