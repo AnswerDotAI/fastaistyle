@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.36
+
+### Bug Fixes
+
+- Keep chkstyle from undoing its own nested builder fixes ([#54](https://github.com/AnswerDotAI/fastaistyle/pull/54)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.35
 
 ### Bug Fixes
