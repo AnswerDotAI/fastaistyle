@@ -170,9 +170,12 @@ def test_split_string_literal_reports_uncommented_multiline_strings_without_auto
         )
         ''')
     assert not ({"split-string-literal", "inefficient-multiline-expression"} & _rules(_check(protected)))
+    assert _fix("text = join(\n    lines, '\\n')") == r"text = join(lines, '\n')"
 
 
 def test_width_decisions_distinguish_code_from_literal_and_comment_tokens():
+    name = "x" * 122
+    assert _fix(f"from stats import (\n    {name},\n)", ["multi-line-from-import"]) == f"from stats import {name}"
     for width in (80, 81):
         src = f"if {'x' * width}:\n    return_value = {'y' * 40}\n"
         assert ("single-statement-body" in _rules(_check(src))) == (width == 80)
@@ -228,6 +231,7 @@ def test_pragmas_and_generated_headers_protect_sources_from_checking_and_fixing(
 
 def test_import_analysis_resolves_closures_annotations_exports_and_modern_scopes():
     assert _fix("import os; x = 1") == "x = 1"
+    assert chkstyle.fix_source("import os; x = 1", "t.py", "nested-builder-call")[0] == "import os; x = 1"
     src = "def f():\r\n\timport os\r\n\timport sys\r\n\treturn os.name, sys.path"
     joined = _fix(src)
     assert joined == "def f():\r\n\timport os, sys\r\n\treturn os.name, sys.path"
@@ -331,7 +335,7 @@ def test_notebook_import_usage_tracks_the_original_node():
     assert _rules(expected) == {"exported-import-nonexport"}
     assert _check_nb([*cells, "#| chkstyle: skip\nnot valid Python!\n"]) == expected
     repeated = ["#| export\nimport sys", "#| exec_doc\nimport sys\nprint(sys.version_info)"]
-    assert _rules(_check_nb(repeated)) == {"unused-import"}
+    assert _rules(_check_nb(repeated, "preview")) == {"unused-import"}
 
 
 def test_notebook_narrative_tracks_lessons_in_document_order_not_cell_layout():
@@ -393,7 +397,7 @@ def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_
 
 def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_selection(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-    _write(tmp_path, "xdg/chkstyle/config.toml", 'skip_paths = ["_proc"]\nignore = ["lhs-assignment-annotation"]\n')
+    _write(tmp_path, "xdg/chkstyle/config.toml", 'nb-narrative = false\nskip_paths = ["_proc"]\nignore = ["lhs-assignment-annotation"]\n')
     root = tmp_path / "proj"
     _write(root, "pyproject.toml", '''
         [tool.chkstyle]
@@ -421,7 +425,7 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     for name in ("_proc/t.py", "ignored/t.py"): assert files[name].read_text() == src
     out = capsys.readouterr().out
     assert "gen/t.py" in out and "pkg/_modidx.py" in out and "_proc/t.py" not in out and "ignored/t.py" not in out and "link.py" not in out
-    assert "lhs-assignment-annotation" not in _rules(chkstyle.check_notebook(str(nb_path)))
+    assert "lhs-assignment-annotation" not in _rules(chkstyle.check_path(nb_path))
     other = _write(tmp_path, "other/m.py", "import os\na = 1; b = 2\n")
     _write(tmp_path, "off/pyproject.toml", "[tool.chkstyle]\ndisabled = true\n")
     _write(tmp_path, "off/x.py", "a = 1; b = 2\n")
@@ -442,10 +446,10 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     assert "0 violations in 1 file(s)" in capsys.readouterr().out
     crlf = tmp_path / "other/crlf.py"
     crlf.write_bytes(b'def f(x):\r\n    """Wrap\r\n    here."""\r\n    if x:\r\n        return 1\r\n')
-    issue = next(i for i in chkstyle.check_file(crlf) if i.rule == 'hard-wrapped-docstring')
+    issue = next(i for i in chkstyle.check_path(crlf) if i.rule == 'hard-wrapped-docstring')
     (a,b),_ = issue.edit
     assert crlf.read_bytes()[a:b] == b'"""Wrap\r\n    here."""'
-    assert chkstyle.fix_file(str(crlf), chkstyle.SAFE_FIX_RULES)
+    assert not chkstyle.check_path(crlf, fix=chkstyle.SAFE_FIX_RULES)
     assert crlf.read_bytes() == b"def f(x):\r\n    'Wrap here.'\r\n    if x: return 1\r\n"
     _write(tmp_path, "pyproject.toml", '[project]\nrequires-python = "==3.13.*"\n[tool.uv.workspace]\nmembers = ["./*"]\n')
     for name, req, rc in (("p311", ">=3.11", 1), ("p311_cap", ">=3.11,<3.13", 1), ("p312", ">=3.12", 0), ("no_toml", None, 1)):
@@ -459,17 +463,20 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     ign_py = _write(tmp_path, "ign/a.py", "def f():\n    c = Card(\n            Ul(1),\n            header=add\n            )\n")
     assert chkstyle.main(["chkstyle", "--fix", "--fix-rule", "all", str(tmp_path / "ign")]) == 0
     assert ign_py.read_text() == "def f():\n    c = Card(\n        Ul(1),\n        header=add\n    )\n"
-    assert "closing-bracket" in _rules(chkstyle.check_path(ign_py)) and chkstyle.fix_path(ign_py, chkstyle.SAFE_FIX_RULES)
+    assert not chkstyle.check_path(ign_py, ignore={"closing-bracket", "inefficient-multiline-expression"})
+    assert "closing-bracket" in _rules(chkstyle.check_path(ign_py, ignore="nested-builder-call"))
+    assert "closing-bracket" not in _rules(chkstyle.check_path(ign_py, fix="closing-bracket"))
     big = _write(tmp_path, "other/big.py", "d = {\n" + "".join(f'    "k{i}": {i},\n' for i in range(18)) + "}\n")
     capsys.readouterr()
     assert chkstyle.main(["chkstyle", str(big)]) == 1
     assert "... (10 lines omitted)" in capsys.readouterr().out
-    _write(tmp_path, "ns/pyproject.toml", '[tool.chkstyle]\nnb-narrative-skip = ["ship/ui", "17_landing.ipynb"]\n')
+    _write(tmp_path, "ns/pyproject.toml", '[tool.chkstyle]\nnb_narrative = true\nnb-narrative-skip = ["ship/ui", "17_landing.ipynb"]\n')
     narr_nb = _nb(["#| default_exp ui\n", "#| export\na = 1; b = 2\n", "#| export\n" + "\n".join(f"x{i} = {i}" for i in range(26)) + "\n"])
     (tmp_path / "ns/ship/ui").mkdir(parents=True)
     write_nb(narr_nb, tmp_path / "ns/ship/17_landing.ipynb")
     write_nb(narr_nb, tmp_path / "ns/ship/ui/01_home.ipynb")
     write_nb(narr_nb, tmp_path / "ns/ship/00_core.ipynb")
+    assert _rules(chkstyle.check_path(tmp_path / "ns/ship/00_core.ipynb", ignore={"long-implementation-run"})) == {"semicolon"}
     capsys.readouterr()
     assert chkstyle.main(["chkstyle", "--show-rule", str(tmp_path / "ns")]) == 1
     ns_out = capsys.readouterr().out
@@ -663,6 +670,6 @@ def test_closer_alignment_barrels_tables_and_return_generics():
     assert _check(tight_rows) == []
     nested_d = "def f(a):\n    return dict(title=truncstr(f'Err: {a}', 256), color=15158332,\n        fields=[dict(name='User', value=str(a or '-'), inline=True),\n            dict(name='Route', value=truncstr(f'{a.method} {a.url.path}?{a.url.query or \"\"}', 1024), inline=True),\n            dict(name='Ref', value=str(a.headers.get('referer') or '-'), inline=True)],\n        footer=dict(text=dt.now().strftime('%b %d')))\n"
     assert _check(nested_d) == []
-    multi_t = "d = dict(\n    A=[(1, 2)],\n    Other=[\n        ('fireworks_ai/qwen', 'Qwen 4 Max'),\n        ('fireworks_ai/mini', 'MiniMax Flash'),\n        ('fireworks_ai/kimi', 'Kimi Pro'),\n        ('fireworks_ai/glm', 'GLM 5.3'),\n        ('fireworks_ai/ds', 'DeepSeek Flash')])\n"
+    multi_t = "d = dict(\n    Other=[\n        ('fireworks_ai/qwen', 'Qwen 4 Max'),\n        ('fireworks_ai/mini', 'MiniMax Flash'),\n        ('fireworks_ai/kimi', 'Kimi Pro'),\n        ('fireworks_ai/glm', 'GLM 5.3'),\n        ('fireworks_ai/ds', 'DeepSeek Flash')],\n    A=[(1, 2)])\n"
     fixed_mt = _fix(multi_t, ["inefficient-multiline-expression"])
     assert all(len(l) <= 140 for l in fixed_mt.splitlines()) and _check(fixed_mt) == []
