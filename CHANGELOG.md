@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.37
+
+### Breaking Changes
+
+- Replace separate file checkers and fixers with check_path ([#55](https://github.com/AnswerDotAI/fastaistyle/pull/55)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.36
 
 ### Bug Fixes
