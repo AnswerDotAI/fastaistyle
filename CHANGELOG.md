@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.38
+
+### New Features
+
+- Strip stray trailing commas on collapsed calls, auto-fix notebook unused imports, and check `ship/` guide notebooks ([#56](https://github.com/AnswerDotAI/fastaistyle/pull/56)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.37
 
 ### Breaking Changes
