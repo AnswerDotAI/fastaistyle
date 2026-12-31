@@ -681,11 +681,10 @@ class _ExprLayout:
 
         def gap_edit(left, right):
             a,b = pos(left.end),pos(right.start)
-            if b<=a: return
             x,y = left.string,right.string
-            if left.end[0] != right.start[0]:
-                if x=="," and y in (")", "]", "}") and right.end not in ctx.tuple_closers: a -= 1
-                gap = "" if x in ("(", "[", "{", ".") or y in (")", "]", "}", ",", ".") else " "
+            if left.type == right.type == tokenize.OP and x=="," and y in ")]}" and right.end not in ctx.tuple_closers: return (a-1, b), ""
+            if b<=a: return
+            if left.end[0] != right.start[0]: gap = "" if x in ("(", "[", "{", ".") or y in (")", "]", "}", ",", ".") else " "
             elif b-a>1 and x in (",", ":"): gap = " "
             elif b-a>1 and (x in ("(", "[", "{") or y in (")", "]", "}")): gap = ""
             else: return
@@ -818,23 +817,31 @@ def _annotation_issues(ctx: _SourceCtx, node, check_nested: bool=False):
         msg = _with_hint(f"nested generics depth {depth}", "drop detail that neither callers nor tools need")
         ctx.issue("nested-generics", node.lineno, msg, _segment_lines(ctx, node))
 
+def _keep_suite_lines(tree, items):
+    dead = {n for n,u in items if all(_import_name(a, isinstance(n, ast.ImportFrom)) in u for a in n.names)}
+    if not dead: return set()
+    return {s for p in ast.walk(tree) if p is not tree for _,b in ast.iter_fields(p)
+        if isinstance(b, list) and b and isinstance(b[0], ast.stmt) and all(s in dead for s in b) for s in b}
+
+def _unused_import_edit(ctx, node, unused, keep_line=False):
+    start,end,seg = ctx.src.span_text(node)
+    if not _standalone_import(ctx, node, seg): return None
+    aliases = [alias for alias in node.names if _import_name(alias, isinstance(node, ast.ImportFrom)) not in unused]
+    if not aliases: return None if keep_line else (_line_span(ctx, node.lineno), "")
+    repl = _import_src(aliases) if isinstance(node, ast.Import) else _from_import_src(node, aliases)
+    return (start,end), repl
+
 def _unused_import_issues(ctx: _SourceCtx, notebook):
     "Issues for unused imports."
     if not notebook:
         if os.path.basename(ctx.path) == "__init__.py": return
         def barrel(n): return isinstance(n, (ast.Import, ast.ImportFrom)) or _is_docstring_stmt(n) or _is_all_assign(n, "__all__") or _is_main_guard(n)
         if all(barrel(n) for n in ctx.tree.body): return
-    for node,unused in _unused_import_items(ctx.tree, ctx.path):
-        start,end,seg = ctx.src.span_text(node)
-        edit = None
-        if _standalone_import(ctx, node, seg):
-            aliases = [alias for alias in node.names if _import_name(alias, isinstance(node, ast.ImportFrom)) not in unused]
-            if aliases:
-                repl = _import_src(aliases) if isinstance(node, ast.Import) else _from_import_src(node, aliases)
-                edit = (start,end), repl
-            else: edit = _line_span(ctx, node.lineno), ""
+    items = _unused_import_items(ctx.tree, ctx.path)
+    keep = _keep_suite_lines(ctx.tree, items)
+    for node,unused in items:
         msg = _with_hint(f"unused import: {', '.join(unused)}", UNUSED_IMPORT_HINT)
-        ctx.issue("unused-import", node.lineno, msg, _snippet(seg), edit)
+        ctx.issue("unused-import", node.lineno, msg, _snippet(ctx.src.segment(node)), _unused_import_edit(ctx, node, unused, node in keep))
 
 def _short_import_issues(ctx: _SourceCtx):
     "Issues for consecutive short imports."
@@ -1172,7 +1179,7 @@ def _code_cell(cell, path):
     orig, d = entry["orig_lines"], cell.directives
     n_raw = sum(1 for l in orig if l.strip() and not l.lstrip().startswith("#|"))
     eval_false = d.get("eval", "").lower() == "false"
-    entry.update(id=cell.get("id", "unknown"),
+    entry.update(id=cell.get("id", "unknown"), cell=cell,
         n=sum(t.type == tokenize.NEWLINE for t in entry["tokens"]) if entry["tree"] else n_raw,
         export=bool(NB_EXPORT_KEYS & d.keys()), exportd="exportd" in d, hide="hide" in d,
         skip=_skip_cell(cell), eval_false=eval_false, mix_exempt=bool(NB_MIX_EXEMPT_KEYS & d.keys()) or eval_false)
@@ -1208,8 +1215,8 @@ def _first_non_export_import_cell_id(cells: list[dict]) -> str | None:
         if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in cell["tree"].body): return cell["id"]
     return None
 
-def _check_notebook_unused_imports(cells: list[dict], path: str, issues: list[Issue]):
-    "Check unused imports across exported notebook cells; a skipped cell still counts as a user of imports but gets no issues of its own."
+def _notebook_unused_import_issues(cells: list[dict], path: str):
+    "Yield `(cell, Issue)` for unused imports across exported notebook cells; skipped cells still count as users."
     export_cells,examples = partition((c for c in cells if c["tree"]), lambda c:c["export"])
     if not export_cells: return
     export_tree = _cell_module(export_cells)
@@ -1224,17 +1231,21 @@ def _check_notebook_unused_imports(cells: list[dict], path: str, issues: list[Is
     target = _first_non_export_import_cell_id(examples)
     dest = f"to cell {target}" if target else "into a non-exported imports cell"
     move_hint = f"move imports used only in non-exported cells {dest}"
+    rows = []
     for node,unused in imports:
         cell,lineno = origins[node],node.lineno
         if cell["skip"] or lineno in cell["suppressed"]: continue
+        rows.append((cell, node, lineno, *partition(unused, lambda name:(node, name) in used)))
+    keep = _keep_suite_lines(export_tree, [(n, d) for _,n,_,__,d in rows if d])
+    for cell,node,lineno,moved,dead in rows:
         node_src = cell["lines"][lineno-1:node.end_lineno]
-        moved,dead = partition(unused, lambda name:(node, name) in used)
         if moved:
             msg = _with_hint(f"exported-cell import only used in non-exported cells: {', '.join(moved)}", move_hint)
-            issues.append(Issue("exported-import-nonexport", cell["path"], lineno, msg, node_src, cell_id=cell["id"]))
+            yield cell["cell"], Issue("exported-import-nonexport", cell["path"], lineno, msg, node_src, cell_id=cell["id"])
         if dead:
+            edit = _unused_import_edit(cell["ctx"], node, dead, node in keep) if cell["orig_lines"][lineno-1] == cell["lines"][lineno-1] else None
             msg = _with_hint(f"unused import: {', '.join(dead)}", UNUSED_IMPORT_HINT)
-            issues.append(Issue("unused-import", cell["path"], lineno, msg, node_src, cell_id=cell["id"]))
+            yield cell["cell"], Issue("unused-import", cell["path"], lineno, msg, node_src, edit=edit, cell_id=cell["id"], _source=cell["source"])
 
 def _has_show_doc(tree) -> bool:
     return any(isinstance(n, ast.Call) and (getattr(n.func, "id", None) == "show_doc" or getattr(n.func, "attr", None) == "show_doc") for n in ast.walk(tree))
@@ -1338,9 +1349,21 @@ def _check_implementation_run(run, issues):
         f"exported statement score {score}{span}{defs} ({ids}limit {MAX_IMPLEMENTATION_SCORE})",
         "review the amount of implementation between lessons, not individual cell boundaries", context_ids=tuple(c["id"] for c in cells[1:]))
 
+def _is_ship_nb(path: str) -> bool:
+    p = Path(path)
+    if p.exists():
+        p = p.resolve()
+        if (root := find_file_parents(("pyproject.toml", "ship.toml", ".git"), p)):
+            parts = p.relative_to(root.resolve()).parts
+            return len(parts) > 1 and parts[0] == "ship" and not any(x.startswith(("_", ".")) for x in parts[1:])
+    parts = p.parts
+    if "ship" not in parts: return False
+    tail = parts[parts.index("ship") + 1:]
+    return bool(tail) and not any(x.startswith(("_", ".")) for x in tail)
+
 def _check_notebook_narrative(cells: list, has_exp: bool, path: str, issues: list[Issue]):
     "Narrative rules for fastship docs notebooks: keep cells small and interleave markdown prose with the code."
-    if not (os.path.basename(path) == "index.ipynb" or has_exp): return
+    if not (os.path.basename(path) == "index.ipynb" or has_exp or _is_ship_nb(path)): return
     run, examples, after_prose = [], [], False
     for c in cells:
         if c is None:
@@ -1371,11 +1394,23 @@ def check_nb(
     path = str(path)
     cells, narr_cells, module, skip_showdoc = _notebook_cells(nb, path)
     issues = [issue for cell in cells if not cell["skip"] for issue in _cell_issues(cell, align_closers)]
-    _check_notebook_unused_imports(cells, path, issues)
+    issues.extend(issue for _, issue in _notebook_unused_import_issues(cells, path))
     if not skip_showdoc: _check_notebook_mixed_imports(cells, module is not None, issues)
     if narrative: _check_notebook_narrative(narr_cells, module is not None, path, issues)
     for issue in issues: issue._nb = nb
     return Issues(issues)
+
+def _fix_nb_unused_imports(nb, path: str) -> bool:
+    cells = _notebook_cells(nb, path)[0]
+    by_cell = defaultdict(list)
+    for cell, issue in _notebook_unused_import_issues(cells, path):
+        if issue.rule == "unused-import" and issue.edit: by_cell[id(cell)].append((cell, issue.edit))
+    changed = False
+    for items in by_cell.values():
+        cell = items[0][0]
+        fixed = replace_spans(cell.source, _disjoint_edits(e for _, e in items))
+        if fixed != cell.source: cell.source, changed = fixed, True
+    return changed
 
 def fix_nb(
     nb,                            # In-memory `fastcore.nbio.Notebook` object
@@ -1384,12 +1419,14 @@ def fix_nb(
 ) -> bool:                         # `True` when any cell changed
     "Fix an in-memory Jupyter notebook's code cells in place."
     if (nb_lang(nb) or "python").lower() != "python": return False
-    changed = False
-    for cell in nb.cells:
-        if cell.cell_type != "code" or _skip_cell(cell): continue
-        fixed, changes = fix_source(cell.source, path, selected, notebook=True)
-        if not changes: continue
-        cell.source, changed = fixed, True
+    rules, changed = _fix_rules(selected), False
+    for _ in range(8):
+        for cell in nb.cells:
+            if cell.cell_type != "code" or _skip_cell(cell): continue
+            fixed, n = fix_source(cell.source, path, rules, notebook=True)
+            if n: cell.source, changed = fixed, True
+        if "unused-import" not in rules or not _fix_nb_unused_imports(nb, str(path)): break
+        changed = True
     return changed
 
 def check_path(
@@ -1467,7 +1504,7 @@ notebooks:
   .ipynb files are checked automatically; violations show cell id and in-cell line
   number. Use #| chkstyle: skip in the leading directives or set metadata.nbdev.chkstyle
   to "skip", even if the cell cannot parse. Cells calling ship_export() or nbdev_export() are skipped.
-  Narrative rules (fastship notebooks with a `default_exp` cell, and index.ipynb) check
+  Narrative rules (fastship notebooks with a `default_exp` cell, index.ipynb, and guide notebooks under ship/) check
   that markdown prose accompanies the code; nb-narrative = false in config disables them all.
 
 Exit status is 1 for style violations. Full rule list with examples: README.md.
