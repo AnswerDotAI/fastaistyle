@@ -386,7 +386,7 @@ Drop type details that don't help callers or tools. For example, when a function
 
 ### Notebook narrative rules
 
-These rules run on notebooks with a `#| default_exp` cell and on `index.ipynb`. Set `nb-narrative = false` in `[tool.chkstyle]` to turn them all off, or ignore individual rule IDs. Only published Markdown separates examples. A hidden heading such as `## Export -` does not. The checker counts exported code as implementation, even when the rendered page omits it. Hidden code and cells with `#| chkstyle: skip` are exempt. Directives can appear in source or cell metadata.
+These rules run on notebooks with a `#| default_exp` cell, on `index.ipynb`, and on non-private guide notebooks under `ship/`. Set `nb-narrative = false` in `[tool.chkstyle]` to turn them all off, or ignore individual rule IDs. Only published Markdown separates examples. A hidden heading such as `## Export -` does not. The checker counts exported code as implementation, even when the rendered page omits it. Hidden code and cells with `#| chkstyle: skip` are exempt. Directives can appear in source or cell metadata.
 
 | Rule id | Fires when |
 |---|---|

@@ -315,6 +315,17 @@ def test_notebook_imports_are_analyzed_as_an_exported_module_not_as_isolated_cel
     assert chkstyle.check_nb(nb, "t.ipynb") == []
     nb.cells[0].source += "import collections\n"
     assert _rules(chkstyle.check_nb(nb, "t.ipynb")) == {"unused-import"}
+    assert not chkstyle.fix_nb(nb, chkstyle.SAFE_FIX_RULES, "t.ipynb") and _rules(chkstyle.check_nb(nb, "t.ipynb")) == {"unused-import"}
+    mix_u = _nb(["#| export\nfrom mod import a, b, c\nx = a()\n", "b()\n"])
+    assert chkstyle.fix_nb(mix_u, {"unused-import"}, "t.ipynb") and mix_u.cells[0].source == "#| export\nfrom mod import a, b\nx = a()\n"
+    ml_u = _nb(["#| export\nfrom mod import (\n    dead,\n)\nx = 1\n"])
+    assert chkstyle.fix_nb(ml_u, {"all"}, "t.ipynb") and ml_u.cells[0].source == "#| export\nx = 1\n"
+    tc = "if TYPE_CHECKING:\n    from mod import dead\n    from mod2 import dead2\n"
+    assert _fix("TYPE_CHECKING = False\n" + tc, ["all"]) == "TYPE_CHECKING = False\n" + tc
+    assert _fix("TYPE_CHECKING = False\nif TYPE_CHECKING:\n    from mod import used, dead\n    x = used\n", ["all"]) == (
+        "TYPE_CHECKING = False\nif TYPE_CHECKING:\n    from mod import used\n    x = used\n")
+    tc_nb = _nb(["#| export\nTYPE_CHECKING = False\n" + tc])
+    assert not chkstyle.fix_nb(tc_nb, {"all"}, "t.ipynb") and tc_nb.cells[0].source == "#| export\nTYPE_CHECKING = False\n" + tc
     nb.cells.append(mk_cell("#| export\n_all_ = ['collections']\n", id="cell8"))
     assert chkstyle.check_nb(nb, "t.ipynb") == []
     mix = "note = '# chkstyle: off'\nimport os\nos.getcwd()\n"
@@ -393,6 +404,9 @@ def test_notebook_narrative_scores_structure_and_exempts_docs_and_non_narrative_
     assert _check_nb(logical) == []
     assert _check_nb(["y # explain\n"]) == []
     assert _rules(_check_nb(["y # explain\n"], "index.ipynb")) == {"comment-in-example"}
+    assert _rules(_check_nb(["y # explain\n", "x = 1\n" * 11], "ship/how_to/guide.ipynb")) == {"comment-in-example", "long-example-cell"}
+    for skip_p in ("ship/_draft.ipynb", "ship/_internal/ship/guide.ipynb", "ship/.ipynb_checkpoints/guide.ipynb"):
+        assert _check_nb(["y # explain\n"], skip_p) == []
 
 
 def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_selection(tmp_path, monkeypatch, capsys):
@@ -482,6 +496,13 @@ def test_cli_combines_user_project_config_traverses_sources_and_overrides_fix_se
     ns_out = capsys.readouterr().out
     assert "17_landing.ipynb:cell[cell1]:2: [semicolon]" in ns_out and "17_landing.ipynb" not in ns_out.replace("17_landing.ipynb:cell[cell1]:2: [semicolon]", "")
     assert "01_home.ipynb:cell[cell1]:2: [semicolon]" in ns_out and "long-implementation-run" in ns_out and "00_core.ipynb" in ns_out
+    anc = tmp_path / "ship/other_repo"
+    (anc / ".git").mkdir(parents=True)
+    write_nb(_nb(["y # explain\n"]), anc / "scratch.ipynb")
+    assert chkstyle.check_path(anc / "scratch.ipynb") == []
+    (anc / "ship").mkdir()
+    write_nb(_nb(["y # explain\n"]), anc / "ship/guide.ipynb")
+    assert _rules(chkstyle.check_path(anc / "ship/guide.ipynb")) == {"comment-in-example"}
 
 
 def test_hard_wrapped_docstrings():
@@ -620,6 +641,9 @@ def test_closer_alignment_barrels_tables_and_return_generics():
     assert _fix(two_t, ["closing-bracket"]) == "hdrs = (\n    SortableJS('.s'),\n    MarkdownJS('.m'))\n"
     one_t = "x = (\n    f(1),\n)\n"
     assert _fix(one_t, ["closing-bracket"]) == "x = (\n    f(1),)\n"
+    assert _fix("f(\n    a,\n    b,)\n", ["all"]) == "f(a, b)\n"
+    assert _fix("f(\n    (1,),)\n", ["all"]) == "f((1,))\n"
+    assert _fix("f(\n    f\"{n:,}\",\n    b,)\n", ["all"]) == "f(f\"{n:,}\", b)\n"
     sub = 'x = d[\n    key,\n]\n'
     for rules in (["closing-bracket"], ["inefficient-multiline-expression"], ["all"]):
         assert ast.dump(ast.parse(_fix(sub, rules))) == ast.dump(ast.parse(sub))
